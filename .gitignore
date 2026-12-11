@@ -1,0 +1,6 @@
+weights/
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+check_output.txt

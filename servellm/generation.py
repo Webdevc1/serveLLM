@@ -1,0 +1,81 @@
+"""The generation loop: prefill once, then decode one token at a time."""
+import torch
+
+from .cache import KVCache
+from .sampling import sample_next
+
+
+def _device(model):
+    return next(model.parameters()).device
+
+
+@torch.no_grad()
+def stream(model, ids, max_new_tokens, temperature=0.0, top_k=None, top_p=None,
+           use_cache=True, generator=None, eos_id=None):
+    """Yields new token ids one at a time ([B, 1] each). Stops early at eos_id."""
+    max_len = model.max_len
+    ids = ids[:, -max_len:].to(_device(model))
+    pick = lambda logits: sample_next(logits, temperature, top_k, top_p, generator)
+    is_end = lambda t: eos_id is not None and bool((t == eos_id).all())
+
+    if use_cache:
+        cache = KVCache(model.n_layer)
+        logits = model(ids, cache)                   # PREFILL: the whole prompt in one pass
+        for _ in range(max_new_tokens):
+            next_id = pick(logits[:, -1, :])
+            if is_end(next_id):
+                return
+            yield next_id
+            if cache.length >= max_len:
+                return
+            logits = model(next_id, cache)           # DECODE: only the one new token
+    else:
+        for _ in range(max_new_tokens):              # the slow Week 1 way, kept for comparison
+            logits = model(ids[:, -max_len:])
+            next_id = pick(logits[:, -1, :])
+            if is_end(next_id):
+                return
+            yield next_id
+            ids = torch.cat([ids, next_id], dim=1)
+
+
+def generate(model, ids, max_new_tokens, **kwargs):
+    """Returns the prompt plus all new tokens: [B, T + new]."""
+    new = [t.to(ids.device) for t in stream(model, ids, max_new_tokens, **kwargs)]
+    return torch.cat([ids] + new, dim=1)
+
+
+@torch.no_grad()
+def generate_batch(model, prompts, max_new_tokens, temperature=0.0, top_k=None, top_p=None,
+                   generator=None, eos_id=None, pad_id=0):
+    """Runs several prompts of different lengths TOGETHER (static batching).
+
+    prompts: list of token-id lists.  Returns a list of new-token lists, one per prompt.
+    Why it's faster: every decode step reads all the weights once and produces a token
+    for EVERY prompt, instead of reading the weights once per prompt.
+    """
+    dev = _device(model)
+    B, L = len(prompts), max(len(p) for p in prompts)
+    ids = torch.full((B, L), pad_id, dtype=torch.long, device=dev)
+    valid = torch.zeros(B, L, dtype=torch.bool, device=dev)
+    for i, p in enumerate(prompts):            # LEFT padding: all prompts end in the last column
+        ids[i, L - len(p):] = torch.tensor(p, device=dev)
+        valid[i, L - len(p):] = True
+
+    cache = KVCache(model.n_layer)
+    logits = model(ids, cache, valid)          # prefill all prompts at once
+    out = [[] for _ in range(B)]
+    finished = [False] * B
+    for _ in range(max_new_tokens):
+        next_id = sample_next(logits[:, -1, :], temperature, top_k, top_p, generator)  # [B, 1]
+        for i, t in enumerate(next_id[:, 0].tolist()):
+            if finished[i]:
+                continue
+            if eos_id is not None and t == eos_id:
+                finished[i] = True
+            else:
+                out[i].append(t)
+        if all(finished) or cache.length >= model.max_len:
+            break
+        logits = model(next_id, cache)         # finished prompts keep riding along (Week 5 fixes this)
+    return out

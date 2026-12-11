@@ -1,0 +1,69 @@
+"""Week 10: speculative decoding speedup, and proof that the output is unchanged.
+
+  python benchmark_speculative.py --target weights/smollm2 --draft weights/smollm2-135m
+"""
+import argparse
+from pathlib import Path
+from time import perf_counter
+
+import torch
+
+from servellm.generation import stream
+from servellm.loader import load_model
+from servellm.speculative import speculative_generate
+from servellm.tokenizer import Tokenizer
+
+PROMPTS = ["Explain what a hash table is.", "Write a short poem about the monsoon.",
+           "List three tips for a coding interview."]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", default="weights/smollm2")
+    ap.add_argument("--draft", default="weights/smollm2-135m")
+    ap.add_argument("--k", type=int, nargs="+", default=[2, 4, 6])
+    ap.add_argument("--tokens", type=int, default=96)
+    ap.add_argument("--device", default="cpu")
+    args = ap.parse_args()
+
+    tok = Tokenizer(args.target)
+    target = load_model(args.target, device=args.device)
+    draft = load_model(args.draft, device=args.device)
+    prompts = [torch.tensor([tok.encode(tok.format_chat([{"role": "user", "content": p}]))]) for p in PROMPTS]
+
+    def timed_plain():
+        outs, t0 = [], perf_counter()
+        for ids in prompts:
+            outs.append([t.item() for t in stream(target, ids, args.tokens)])
+        return outs, perf_counter() - t0
+
+    timed_plain()  # warm-up
+    base_out, base_t = timed_plain()
+    n_tokens = sum(len(o) for o in base_out)
+    rows = ["| Method | Tokens/s | Speedup | Acceptance rate | Tokens per target pass | Same output |",
+            "| --- | --- | --- | --- | --- | --- |",
+            f"| Target alone | {n_tokens / base_t:.1f} | 1.0x | - | 1.0 | - |"]
+    print(rows[-1], flush=True)
+    for k in args.k:
+        t0, outs, acc, prop, calls = perf_counter(), [], 0, 0, 0
+        for ids in prompts:
+            out, st = speculative_generate(target, draft, ids, args.tokens, k=k)
+            outs.append(out)
+            acc, prop, calls = acc + st["accepted"], prop + st["proposed"], calls + st["target_calls"]
+        t = perf_counter() - t0
+        same = outs == base_out
+        rows.append(f"| Speculative, k={k} | {n_tokens / t:.1f} | {base_t / t:.2f}x | {acc / max(prop, 1):.0%} | "
+                    f"{n_tokens / max(calls, 1):.2f} | {'yes' if same else 'NO'} |")
+        print(rows[-1], flush=True)
+
+    report = "\n".join([f"# Speculative decoding: {Path(args.target).name} drafted by {Path(args.draft).name}", "",
+                        f"Greedy, {args.tokens} tokens x {len(PROMPTS)} prompts, device {args.device}.", "", *rows, "",
+                        "Speedup depends on the size gap between the models and on the hardware: on a CPU the "
+                        "target's forward pass is not as dominated by memory reads as on a GPU.", ""])
+    Path("benchmarks").mkdir(exist_ok=True)
+    Path("benchmarks/speculative.md").write_text(report)
+    print("\nSaved benchmarks/speculative.md")
+
+
+if __name__ == "__main__":
+    main()
