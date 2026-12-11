@@ -1,0 +1,60 @@
+"""Week 10: head-to-head with Hugging Face transformers on the same model and hardware.
+
+  python compare_hf.py --model weights/smollm2 --tokens 128
+For vLLM and llama.cpp, see docs/COMPARISON.md (vLLM needs Linux, e.g. a Kaggle notebook).
+"""
+import argparse
+from pathlib import Path
+from time import perf_counter
+
+import torch
+
+from servellm.generation import stream
+from servellm.loader import DTYPES, load_model
+from servellm.tokenizer import Tokenizer
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="weights/gpt2")
+    ap.add_argument("--tokens", type=int, default=128)
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--dtype", default="float32", choices=list(DTYPES))
+    ap.add_argument("--prompt", default="The history of the Indian railways began")
+    args = ap.parse_args()
+    from transformers import AutoModelForCausalLM
+
+    ids = torch.tensor([Tokenizer(args.model).encode(args.prompt)]).to(args.device)
+    ours = load_model(args.model, dtype=args.dtype, device=args.device)
+    hf = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=DTYPES[args.dtype]).to(args.device).eval()
+
+    def run_ours(n):
+        return [t.item() for t in stream(ours, ids, n)]
+
+    def run_hf(n):
+        with torch.no_grad():
+            out = hf.generate(ids, max_new_tokens=n, min_new_tokens=n, do_sample=False, pad_token_id=0)
+        return out[0, ids.shape[1]:].tolist()
+
+    results = {}
+    for name, fn in [("ServeLLM", run_ours), ("Hugging Face transformers", run_hf)]:
+        fn(4)                                          # warm-up
+        t0 = perf_counter()
+        results[name] = (fn(args.tokens), perf_counter() - t0)
+    same = results["ServeLLM"][0] == results["Hugging Face transformers"][0]
+    rows = ["| Engine | Time (s) | Tokens/s |", "| --- | --- | --- |"]
+    for name, (_, t) in results.items():
+        rows.append(f"| {name} | {t:.2f} | {args.tokens / t:.1f} |")
+    for r in rows:
+        print(r)
+    print(f"Identical tokens: {same}")
+    name = Path(args.model).name
+    report = "\n".join([f"# ServeLLM vs Hugging Face: {name}", "", f"Batch 1, greedy, {args.tokens} new tokens, "
+                        f"{args.dtype} on {args.device}.", "", *rows, "", f"Identical tokens: **{same}**", ""])
+    Path("benchmarks").mkdir(exist_ok=True)
+    Path(f"benchmarks/vs_hf_{name}.md").write_text(report)
+    print(f"Saved benchmarks/vs_hf_{name}.md")
+
+
+if __name__ == "__main__":
+    main()

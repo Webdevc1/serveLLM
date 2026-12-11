@@ -1,0 +1,13 @@
+torch
+safetensors
+huggingface_hub
+tiktoken
+tokenizers
+fastapi
+uvicorn
+httpx
+pytest
+pandas
+pyarrow
+# Reference only: used by tests and compare_hf.py. Never import it in servellm/.
+transformers
