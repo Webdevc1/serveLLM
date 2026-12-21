@@ -26,7 +26,7 @@ def main():
 
     ids = torch.tensor([Tokenizer(args.model).encode(args.prompt)]).to(args.device)
     ours = load_model(args.model, dtype=args.dtype, device=args.device)
-    hf = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=DTYPES[args.dtype]).to(args.device).eval()
+    hf = AutoModelForCausalLM.from_pretrained(args.model, dtype=DTYPES[args.dtype]).to(args.device).eval()
 
     def run_ours(n):
         return [t.item() for t in stream(ours, ids, n)]
@@ -52,8 +52,9 @@ def main():
     report = "\n".join([f"# ServeLLM vs Hugging Face: {name}", "", f"Batch 1, greedy, {args.tokens} new tokens, "
                         f"{args.dtype} on {args.device}.", "", *rows, "", f"Identical tokens: **{same}**", ""])
     Path("benchmarks").mkdir(exist_ok=True)
-    Path(f"benchmarks/vs_hf_{name}.md").write_text(report)
-    print(f"Saved benchmarks/vs_hf_{name}.md")
+    suffix = "" if args.device == "cpu" else "_" + args.device.split(":")[0]   # GPU results get their own file
+    Path(f"benchmarks/vs_hf_{name}{suffix}.md").write_text(report)
+    print(f"Saved benchmarks/vs_hf_{name}{suffix}.md")
 
 
 if __name__ == "__main__":

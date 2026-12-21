@@ -73,8 +73,9 @@ def main():
                         f"{'WikiText-2 (test)' if not args.text_file else args.text_file}, window {args.window}.", "",
                         *rows, "", "Weight-only quantization saves memory; the dequantize step costs time on CPU.", ""])
     Path("benchmarks").mkdir(exist_ok=True)
-    Path(f"benchmarks/quantization_{name}.md").write_text(report)
-    print(f"\nSaved benchmarks/quantization_{name}.md")
+    suffix = "" if args.device == "cpu" else "_" + args.device.split(":")[0]   # GPU results get their own file
+    Path(f"benchmarks/quantization_{name}{suffix}.md").write_text(report)
+    print(f"\nSaved benchmarks/quantization_{name}{suffix}.md")
 
 
 if __name__ == "__main__":

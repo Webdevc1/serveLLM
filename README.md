@@ -16,6 +16,7 @@ tested to leave the output unchanged and benchmarked to show what it buys.
 | Speed | int8 / int4 weight-only quantization; Triton kernels (RMSNorm, SwiGLU, FlashAttention-style attention) | 7, 8 |
 | Latency | Speculative decoding (exact for greedy and sampling) | 10 |
 | Serving | OpenAI-compatible `/v1/chat/completions`, streaming over SSE, `/metrics` | 4, 11 |
+| Structured output | Replies guaranteed to be valid JSON matching a JSON schema (`response_format`): schema compiled to an automaton, vocabulary trie, cached token masks | 12 |
 
 How the pieces fit together, and why each design was chosen: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -38,24 +39,72 @@ Then call it like OpenAI's API:
 
 ## Results
 
-Every number comes from a script in this repo; run it again to reproduce. Results land in `benchmarks/`.
+Measured on a laptop with an AMD Ryzen CPU (8 cores) and an NVIDIA RTX 4060 Laptop GPU (8 GB), Windows,
+PyTorch 2.15, float32 unless noted. `run_checks.bat` reruns every benchmark on the CPU and
+`run_checks_gpu.bat` on the GPU; the numbers below are copied from the files they write in `benchmarks/`
+(GPU files end in `_cuda`).
+
+| What | CPU | GPU (RTX 4060 Laptop) |
+| --- | --- | --- |
+| **KV cache**: decode speed vs recomputing the whole sequence | 7.3x faster (256-token prompt) | 3.4x faster (512-token prompt) |
+| **Batching**: total throughput vs one prompt | 5.2x at 16 prompts | 13.1x at 16, **41.8x at 64** (4,077 tokens/s) |
+| **Engine**: static batching vs one request at a time | 1.6x | 4.9x |
+| **Engine**: continuous batching vs one request at a time | **2.5x** | 1.3x ([why](#whats-slow-and-why)) |
+| **Paged KV cache**: peak memory vs reserving the max length per request | 58.5 MB vs 576 MB | 82.1 MB vs 576 MB |
+| **Prefix caching**: requests sharing a system prompt | 78% of prompt tokens reused, 1.25 s to 0.83 s | 88% reused, 1.12 s to 0.88 s |
+| **int8 weights** (GPT-2) | 475 MB to 232 MB, perplexity unchanged | same, perplexity -0.1% |
+| **int4 weights** (GPT-2) | 194 MB, perplexity +17.4% | 194 MB, perplexity +19.4% |
+| **Speculative decoding** (SmolLM2-360M drafted by SmolLM2-135M) | 0.78-0.87x, slower | 0.58-0.64x, slower ([why](#whats-slow-and-why)) |
+| **vs Hugging Face transformers** (SmolLM2-360M, batch 1) | 8.4 vs 8.7 tokens/s, identical tokens | 23.7 vs 25.4 tokens/s, identical tokens |
+| **Load test** (streaming API, GPT-2) | 27.9 to 77.4 tokens/s from 1 to 8 users | 60.8 to 138.6 tokens/s from 1 to 16 users |
+| **Triton kernels** (fp16) | - | RMSNorm 32x faster than PyTorch ops; attention 24-28x faster than naive and level with PyTorch's fused SDPA at 1-2K tokens (slower at 512) |
+| **Structured output** (SmolLM2-360M, 30 extraction prompts) | - | **100% valid JSON, 100% schema match** (57% and 0% without the constraint); 94-100% of fields right; no speed cost |
+
+The CPU run scored perplexity on 8,000 tokens and the GPU run on 20,000, so their baselines differ (42.18 and 37.73).
+Speculative decoding gives exactly the same tokens as the target model alone in every run.
+
+### What's slow, and why
+
+On the GPU, one request at a time is far below what the hardware can do: 22.6 tokens/s for SmolLM2-360M
+and about 100 tokens/s for GPT-2 small (Hugging Face transformers is no faster). Each new token runs
+hundreds of small GPU kernels, launched one by one from Python. The GPU finishes each in microseconds and
+then waits for the next launch, so the step is bound by launch overhead, not by maths or memory.
+Three results follow from that one cause:
+
+- **Batching helps enormously** (41.8x at 64 prompts): a bigger batch costs almost nothing when the GPU
+  spends most of each step waiting.
+- **Continuous batching loses to static batching on the GPU** (1.3x vs 4.9x) while beating it on the
+  CPU (2.5x vs 1.6x). The scheduler's per-step Python work (block tables, admitting and retiring
+  sequences) runs between every step, and the GPU sits idle during it.
+- **Speculative decoding slows down.** The draft model has 30 layers to the target's 32, so drafting a
+  token takes almost as many kernel launches as checking one.
+
+The fix in progress is CUDA graphs: record one decode step as a graph once, then replay it with a
+single launch.
+
+### Reproduce
+
+Every number comes from a script in this repo. Results land in `benchmarks/`; add `--device cuda` for the GPU.
 
 | Question | Script | Result file |
 | --- | --- | --- |
-| How much does the KV cache speed up decoding? | `benchmark.py` | `benchmarks/kv_cache.md` |
+| How much does the KV cache speed up decoding? | `benchmark.py` | `benchmarks/kv_cache*.md` |
 | How does throughput grow with batch size? | `benchmark_batch.py` | `benchmarks/batching_*.md` |
 | Continuous vs static batching, paged memory, prefix caching | `bench_engine.py` | `benchmarks/engine_*.md` |
 | Size and quality of int8 / int4 weights | `eval_perplexity.py` | `benchmarks/quantization_*.md` |
 | Triton kernels vs PyTorch (GPU) | `bench_kernels.py` | `benchmarks/kernels.md` |
-| Speculative decoding speedup | `benchmark_speculative.py` | `benchmarks/speculative.md` |
+| Speculative decoding speedup | `benchmark_speculative.py` | `benchmarks/speculative*.md` |
 | ServeLLM vs Hugging Face transformers | `compare_hf.py` | `benchmarks/vs_hf_*.md` |
 | Latency and throughput with many users | `load_test.py --spawn weights/gpt2` | `benchmarks/load_test_*.md` |
+| Does forcing JSON help a small model? Validity and extraction accuracy, with and without | `bench_structured.py` | `benchmarks/structured*.md` |
 
 vLLM and llama.cpp comparisons: [docs/COMPARISON.md](docs/COMPARISON.md).
 
 ## Tests
 
     python -m pytest -v
+
+88 tests. The 10 in `test_kernels.py` need an NVIDIA GPU with Triton and are skipped without one.
 
 - `test_parity.py`, `test_llama.py`: both models match Hugging Face's logits.
 - `test_generation.py`: KV cache and batching never change the output.
@@ -64,13 +113,20 @@ vLLM and llama.cpp comparisons: [docs/COMPARISON.md](docs/COMPARISON.md).
 - `test_speculative.py`: speculative decoding never changes the output.
 - `test_kernels.py`: Triton kernels match PyTorch (GPU only).
 - `test_server.py`: the API speaks OpenAI's format; streamed and normal replies match.
+- `test_structured.py`: every path through the schema automaton is valid JSON for the schema; trie masks equal brute force.
+- `test_structured_model.py`: with GPT-2, the engine and the API, constrained replies always parse and match the schema.
 
 ## Using a GPU
 
-1. Install a CUDA build of PyTorch using the command from pytorch.org's install selector.
-2. Add `--device cuda --dtype float16` to any script, or to `serve.py`.
-3. Triton kernels turn on automatically when Triton is installed. It's Linux-first; on Windows
-   try the community `triton-windows` package, or use a Kaggle notebook.
+On Windows, double-click `setup_gpu.bat`. It reads your GPU and driver, installs the matching CUDA
+build of PyTorch into the `servellm` environment (2.15 with CUDA 13.2 for RTX 20 / GTX 16 and newer
+with driver 580+, otherwise 2.14 with CUDA 12.6), checks it with `check_gpu.py`, then installs Triton
+for Windows (`triton-windows<3.9`) and runs the kernel tests. On Linux, install the CUDA build from
+pytorch.org; Triton comes with it.
+
+Then add `--device cuda` (and optionally `--dtype float16`) to any script or to `serve.py`, or
+double-click `run_checks_gpu.bat` to run the tests and every benchmark on the GPU. The Triton kernels
+turn on automatically when Triton is installed.
 
 ## Layout
 
@@ -80,16 +136,29 @@ vLLM and llama.cpp comparisons: [docs/COMPARISON.md](docs/COMPARISON.md).
     tests/           one file per feature
     benchmarks/      results written by the benchmark scripts
     docs/            architecture and comparison notes
+    run_checks.bat, run_checks_gpu.bat, setup_gpu.bat, check_gpu.py
+                     one-click checks and GPU setup on Windows
 
 ## Status
-- [ ] Week 1: GPT-2 from scratch, outputs match Hugging Face
-- [ ] Week 2: sampling, KV cache, benchmark
-- [ ] Week 3: Llama-style model running SmolLM2
-- [ ] Week 4: batched generation; streaming OpenAI-compatible server
-- [ ] Week 5: continuous batching
-- [ ] Week 6: paged KV cache
-- [ ] Week 7: int8 / int4 quantization
-- [ ] Week 8: Triton kernels
-- [ ] Week 9: prefix caching, chunked prefill, load test
-- [ ] Week 10: speculative decoding; head-to-head comparisons
-- [ ] Week 11: engine-backed server
+- [x] Week 1: GPT-2 from scratch, outputs match Hugging Face
+- [x] Week 2: sampling, KV cache, benchmark
+- [x] Week 3: Llama-style model running SmolLM2
+- [x] Week 4: batched generation; streaming OpenAI-compatible server
+- [x] Week 5: continuous batching
+- [x] Week 6: paged KV cache
+- [x] Week 7: int8 / int4 quantization
+- [x] Week 8: Triton kernels
+- [x] Week 9: prefix caching, chunked prefill, load test
+- [x] Week 10: speculative decoding; head-to-head comparisons
+- [x] Week 11: engine-backed server
+- [x] Week 12: structured output (JSON schema)
+- [ ] Week 13: CUDA graphs for the decode step
+
+## Structured output example
+
+    python generate.py "Priya is a 24-year-old data analyst from Pune who knows SQL and Python." ^
+        --model weights/smollm2 --chat --json-schema examples/person.json
+
+Or through the API, exactly like OpenAI's:
+
+    {"messages": [...], "response_format": {"type": "json_schema", "json_schema": {"name": "person", "schema": {...}}}}

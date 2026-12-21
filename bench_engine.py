@@ -101,7 +101,8 @@ def main():
         print(lines[-1], flush=True)
 
     Path("benchmarks").mkdir(exist_ok=True)
-    out = Path(f"benchmarks/engine_{Path(args.model).name}.md")
+    suffix = "" if args.device == "cpu" else "_" + args.device.split(":")[0]   # GPU results get their own file
+    out = Path(f"benchmarks/engine_{Path(args.model).name}{suffix}.md")
     out.write_text("\n".join(lines) + "\n")
     print(f"\nSaved {out}")
 
