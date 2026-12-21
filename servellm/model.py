@@ -73,7 +73,9 @@ class GPT2(nn.Module):
 
     def hidden(self, idx, ctx):
         pos = ctx.positions
-        if pos.max().item() >= self.max_len:
+        # (A CUDA-graph context sets check_length = False: .item() would stop the capture, and
+        # GraphedDecoder has already checked the length on the CPU.)
+        if getattr(ctx, "check_length", True) and pos.max().item() >= self.max_len:
             raise ValueError(f"Text too long: GPT-2 reads at most {self.max_len} tokens")
         x = self.wte(idx) + self.wpe(pos)     # what each token is + where it sits
         for block in self.h:

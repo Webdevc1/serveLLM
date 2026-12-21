@@ -11,11 +11,13 @@ def _device(model):
 
 @torch.no_grad()
 def stream(model, ids, max_new_tokens, temperature=0.0, top_k=None, top_p=None,
-           use_cache=True, generator=None, eos_id=None, constraint=None):
+           use_cache=True, generator=None, eos_id=None, constraint=None, cuda_graph=False):
     """Yields new token ids one at a time ([B, 1] each). Stops early at eos_id.
 
     constraint: a structured.JsonConstraint (batch size 1). Tokens that would break the JSON
     are masked out before sampling, and generation stops as soon as the JSON is complete.
+    cuda_graph: replay each decode step as a recorded CUDA graph (Week 13; GPU only). Same
+    tokens, far fewer kernel launches.
     """
     max_len = model.max_len
     ids = ids[:, -max_len:].to(_device(model))
@@ -38,7 +40,23 @@ def stream(model, ids, max_new_tokens, temperature=0.0, top_k=None, top_p=None,
         constraint.advance(int(t))
         return constraint.done
 
-    if use_cache:
+    if use_cache and cuda_graph:
+        from .cuda_graph import bucket_len, get_decoder
+        B, P = ids.shape
+        dec = get_decoder(model, B, bucket_len(P + max_new_tokens, max_len))
+        logits = dec.prefill(ids)                    # PREFILL as usual, copied into the static cache
+        n = P                                        # tokens in the cache so far
+        for _ in range(max_new_tokens):
+            next_id = pick(logits[:, -1, :])
+            if is_end(next_id):
+                return
+            finished = accept(next_id)
+            yield next_id
+            if finished or n >= dec.max_len:
+                return
+            logits = dec.run(next_id, n)             # DECODE: one graph replay = the whole step
+            n += 1
+    elif use_cache:
         cache = KVCache(model.n_layer)
         logits = model(ids, cache)                   # PREFILL: the whole prompt in one pass
         for _ in range(max_new_tokens):

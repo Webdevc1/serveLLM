@@ -4,6 +4,7 @@
   python generate.py "Explain gravity in one sentence." --model weights/smollm2 --chat
   python generate.py "Once upon a time" --temperature 0.8 --top-p 0.9 --tokens 80
   python generate.py "Priya, 24, data analyst from Pune" --model weights/smollm2 --chat --json-schema examples/person.json
+  python generate.py "Explain gravity." --model weights/smollm2 --chat --device cuda --cuda-graph
 """
 import argparse
 import json
@@ -32,6 +33,7 @@ def main():
     parser.add_argument("--quantize", type=int, choices=[8, 4], default=None)
     parser.add_argument("--json", action="store_true", help="force the reply to be a JSON object")
     parser.add_argument("--json-schema", default=None, help="force the reply to match this JSON schema file")
+    parser.add_argument("--cuda-graph", action="store_true", help="replay each decode step as a CUDA graph (GPU)")
     args = parser.parse_args()
 
     tok = Tokenizer(args.model)
@@ -49,7 +51,8 @@ def main():
     print(args.prompt if not args.chat else f"> {args.prompt}\n", end="", flush=True)
     for next_id in stream(model, torch.tensor([tok.encode(text)]), args.tokens, temperature=args.temperature,
                           top_k=args.top_k, top_p=args.top_p, use_cache=not args.no_cache,
-                          generator=generator, eos_id=tok.eos_id if args.chat else None, constraint=constraint):
+                          generator=generator, eos_id=tok.eos_id if args.chat else None, constraint=constraint,
+                          cuda_graph=args.cuda_graph):
         print(detok.push(next_id.item()), end="", flush=True)
     print()
 

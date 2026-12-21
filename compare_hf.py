@@ -31,17 +31,24 @@ def main():
     def run_ours(n):
         return [t.item() for t in stream(ours, ids, n)]
 
+    def run_ours_graph(n):
+        return [t.item() for t in stream(ours, ids, n, cuda_graph=True)]
+
     def run_hf(n):
         with torch.no_grad():
             out = hf.generate(ids, max_new_tokens=n, min_new_tokens=n, do_sample=False, pad_token_id=0)
         return out[0, ids.shape[1]:].tolist()
 
     results = {}
-    for name, fn in [("ServeLLM", run_ours), ("Hugging Face transformers", run_hf)]:
-        fn(4)                                          # warm-up
+    engines = [("ServeLLM", run_ours), ("Hugging Face transformers", run_hf)]
+    if args.device.startswith("cuda"):
+        engines.insert(1, ("ServeLLM + CUDA graphs", run_ours_graph))
+    for name, fn in engines:
+        fn(args.tokens if fn is run_ours_graph else 4)  # warm-up (the graph one records its graph here)
         t0 = perf_counter()
         results[name] = (fn(args.tokens), perf_counter() - t0)
-    same = results["ServeLLM"][0] == results["Hugging Face transformers"][0]
+    hf_tokens = results["Hugging Face transformers"][0]
+    same = all(toks == hf_tokens for toks, _ in results.values())
     rows = ["| Engine | Time (s) | Tokens/s |", "| --- | --- | --- |"]
     for name, (_, t) in results.items():
         rows.append(f"| {name} | {t:.2f} | {args.tokens / t:.1f} |")
