@@ -1,0 +1,41 @@
+# Runs the whole test suite on every push and pull request, on a CPU. The tests that need an
+# NVIDIA GPU (Triton kernels, CUDA graphs) skip themselves here; they were run on an RTX 4060
+# with run_checks_gpu.bat, check_cuda_graphs.bat and check_week14.bat.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install (CPU build of PyTorch, then the rest)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+
+      - name: Restore model weights
+        uses: actions/cache@v4
+        with:
+          path: weights
+          key: weights-gpt2-smollm2-360m-135m-v1
+
+      - name: Download models (skipped when cached)
+        run: |
+          test -f weights/gpt2/model.safetensors || python download_model.py gpt2
+          test -f weights/smollm2/model.safetensors || python download_model.py smollm2
+          test -f weights/smollm2-135m/model.safetensors || python download_model.py smollm2-135m
+
+      - name: Tests
+        run: python -m pytest -q

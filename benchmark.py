@@ -14,7 +14,7 @@ from time import perf_counter
 import torch
 
 from servellm.generation import stream
-from servellm.loader import DTYPES
+from servellm.loader import DTYPES, result_suffix
 from servellm.weights import load_gpt2
 
 
@@ -77,7 +77,7 @@ def main():
     report = "\n".join(["# KV cache benchmark", "", f"GPT-2 small (124M), {args.dtype}, batch 1, "
                         f"{args.new_tokens} new tokens, greedy. Hardware: {hardware}.", "", *rows, "", *speedups, ""])
     Path("benchmarks").mkdir(exist_ok=True)
-    suffix = "" if args.device == "cpu" else "_" + args.device.split(":")[0]   # GPU results get their own file
+    suffix = result_suffix(args.device, args.dtype)          # GPU / half-precision results get their own file
     out = Path(f"benchmarks/kv_cache{suffix}.md")
     out.write_text(report)
     print("\n" + "\n".join(speedups) + f"\n\nSaved {out}")

@@ -10,7 +10,7 @@ from time import perf_counter
 import torch
 
 from servellm.generation import generate_batch
-from servellm.loader import DTYPES, load_model
+from servellm.loader import DTYPES, load_model, result_suffix
 
 
 def main():
@@ -51,7 +51,7 @@ def main():
                         f"{args.prompt_len}-token prompts, {args.new_tokens} new tokens each, greedy, {args.dtype}. {hardware}.",
                         "", *rows, ""])
     Path("benchmarks").mkdir(exist_ok=True)
-    suffix = "" if args.device == "cpu" else "_" + args.device.split(":")[0]   # GPU results get their own file
+    suffix = result_suffix(args.device, args.dtype)          # GPU / half-precision results get their own file
     out = Path(f"benchmarks/batching_{Path(args.model).name}{suffix}.md")
     out.write_text(report)
     print(f"\nSaved {out}")

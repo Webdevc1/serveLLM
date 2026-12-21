@@ -29,3 +29,53 @@ def test_flash_attention(T, kv_heads):
     mask = torch.triu(torch.ones(T, T, dtype=torch.bool, device="cuda"), diagonal=1)
     ref = dense_attention(q.float(), k.float(), v.float(), mask)
     assert (kernels.flash_attention(q, k, v).float() - ref).abs().max() < 2e-2
+
+
+# ---- Week 15: PagedAttention decode kernel ----
+
+def paged_setup(dtype, heads, kv_heads, lens, bs=16, D=64, extra_width=2):
+    """A paged cache of random keys/values; each sequence's blocks scattered at random."""
+    torch.manual_seed(0)
+    n_blocks = sum(-(-n // bs) for n in lens) + 3
+    kc = torch.randn(n_blocks, kv_heads, bs, D, device="cuda", dtype=dtype)
+    vc = torch.randn_like(kc)
+    perm, tables, i = torch.randperm(n_blocks).tolist(), [], 0
+    for n in lens:
+        nb = -(-n // bs)
+        tables.append(perm[i:i + nb])
+        i += nb
+    width = max(len(t) for t in tables) + extra_width              # extra width must be ignored
+    padded = torch.tensor([t + [0] * (width - len(t)) for t in tables], device="cuda")
+    q = torch.randn(len(lens), heads, D, device="cuda", dtype=dtype)
+    return q, kc, vc, padded, torch.tensor(lens, device="cuda")
+
+
+def paged_reference(q, kc, vc, tables, lens):
+    """Gather each sequence's blocks in order, then plain attention in float32."""
+    out = []
+    for g, n in enumerate(lens.tolist()):
+        KV, D = kc.shape[1], kc.shape[3]
+        k = kc[tables[g]].transpose(0, 1).reshape(KV, -1, D)[:, :n].float()
+        v = vc[tables[g]].transpose(0, 1).reshape(KV, -1, D)[:, :n].float()
+        out.append(dense_attention(q[g][None, :, None].float(), k[None], v[None])[0, :, 0])
+    return torch.stack(out)
+
+
+@pytest.mark.parametrize("dtype,tol", [(torch.float16, 1e-2), (torch.float32, 1e-4)])
+@pytest.mark.parametrize("heads,kv_heads", [(12, 12), (15, 5), (9, 3)])
+def test_paged_decode_attention(dtype, tol, heads, kv_heads):
+    lens = [1, 15, 16, 17, 100, 300]                               # partly full last blocks, one token
+    q, kc, vc, tables, lens_t = paged_setup(dtype, heads, kv_heads, lens)
+    got = kernels.paged_decode_attention(q, kc, vc, tables, lens_t)
+    assert (got.float() - paged_reference(q, kc, vc, tables, lens_t)).abs().max().item() < tol
+
+
+def test_paged_decode_attention_with_strided_inputs():
+    """The engine passes q as a transposed view, and CUDA graphs pass tables and lengths as
+    columns of one packed tensor: neither is contiguous."""
+    q, kc, vc, tables, lens = paged_setup(torch.float16, 15, 5, [5, 40, 77])
+    want = kernels.paged_decode_attention(q, kc, vc, tables, lens)
+    packed = torch.cat([lens[:, None], tables], dim=1)
+    q_view = q.transpose(0, 1).contiguous().transpose(0, 1)         # same values, other strides
+    got = kernels.paged_decode_attention(q_view, kc, vc, packed[:, 1:], packed[:, 0])
+    assert torch.equal(want, got)

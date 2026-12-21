@@ -12,10 +12,13 @@ Two ways to attend:
     one width, every block is gathered in a single indexing op, and a length mask hides the
     padding. One call per layer instead of one per sequence: on a GPU, where each call costs
     a kernel launch, that is the difference between scaling with users and not.
-vLLM does the same thing inside one GPU kernel (PagedAttention) that skips the padding.
+On an NVIDIA GPU the batched call is a Triton kernel instead (Week 15, kernels.py):
+PagedAttention, as in vLLM. It reads each sequence's blocks straight from the cache through
+its block table, so there is no gathered copy and no work on padding at all.
 """
 import torch
 
+from .. import kernels
 from ..cache import dense_attention
 
 
@@ -93,6 +96,10 @@ class PagedContext:
     def _attend_decode(self, layer, q):
         """q: [H, G, D], one new token per sequence  ->  [H, G, D]."""
         _, tables, lens = self.decode
+        if kernels.paged_ok(q, self.kv.block_size):                      # GPU: the PagedAttention kernel
+            out = kernels.paged_decode_attention(q.transpose(0, 1), self.kv.k[layer], self.kv.v[layer],
+                                                 tables, lens)          # [G, H, D]
+            return out.transpose(0, 1)
         keys, values = self.kv.gather_batch(layer, tables)               # [G, KV, L, D]
         if self._blocked is None:                                        # same for every layer
             L = keys.shape[2]

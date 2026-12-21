@@ -9,7 +9,7 @@ from time import perf_counter
 import torch
 
 from servellm.generation import stream
-from servellm.loader import load_model
+from servellm.loader import DTYPES, load_model, result_suffix
 from servellm.speculative import speculative_generate
 from servellm.tokenizer import Tokenizer
 
@@ -24,11 +24,12 @@ def main():
     ap.add_argument("--k", type=int, nargs="+", default=[2, 4, 6])
     ap.add_argument("--tokens", type=int, default=96)
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--dtype", default="float32", choices=list(DTYPES))
     args = ap.parse_args()
 
     tok = Tokenizer(args.target)
-    target = load_model(args.target, device=args.device)
-    draft = load_model(args.draft, device=args.device)
+    target = load_model(args.target, dtype=args.dtype, device=args.device)
+    draft = load_model(args.draft, dtype=args.dtype, device=args.device)
     prompts = [torch.tensor([tok.encode(tok.format_chat([{"role": "user", "content": p}]))]) for p in PROMPTS]
 
     def timed_plain(graph=False):
@@ -70,13 +71,15 @@ def main():
             print(rows[-1], flush=True)
 
     report = "\n".join([f"# Speculative decoding: {Path(args.target).name} drafted by {Path(args.draft).name}", "",
-                        f"Greedy, {args.tokens} tokens x {len(PROMPTS)} prompts, device {args.device}.", "", *rows, "",
+                        f"Greedy, {args.tokens} tokens x {len(PROMPTS)} prompts, device {args.device}, {args.dtype}.", "", *rows, "",
                         "Speedup depends on the size gap between the models and on the hardware: on a CPU the "
                         "target's forward pass is not as dominated by memory reads as on a GPU.", ""])
     Path("benchmarks").mkdir(exist_ok=True)
-    suffix = "" if args.device == "cpu" else "_" + args.device.split(":")[0]   # GPU results get their own file
-    Path(f"benchmarks/speculative{suffix}.md").write_text(report)
-    print(f"\nSaved benchmarks/speculative{suffix}.md")
+    suffix = result_suffix(args.device, args.dtype)          # GPU / half-precision results get their own file
+    name = Path(args.target).name
+    out = Path(f"benchmarks/speculative{'' if name == 'smollm2' else '_' + name}{suffix}.md")
+    out.write_text(report)
+    print(f"\nSaved {out}")
 
 
 if __name__ == "__main__":

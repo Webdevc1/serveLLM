@@ -109,7 +109,9 @@ def main():
     report = "\n".join([f"# Load test: {model}", "", f"Streaming chat requests, {args.max_tokens} tokens each, greedy.{where}",
                         "", *rows, "", f"Engine stats after the run: `{json.dumps(metrics)}`", ""])
     Path("benchmarks").mkdir(exist_ok=True)
-    suffix = "" if args.device == "cpu" or not args.spawn else "_" + args.device.split(":")[0]   # GPU results get their own file
+    short = {"float32": "", "float16": "_fp16", "bfloat16": "_bf16"}[args.dtype]   # (no torch import: this
+    suffix = ((("" if args.device == "cpu" else "_" + args.device.split(":")[0]) + short)   # also tests other
+              if args.spawn else "")                                             # servers, like vLLM)
     if args.spawn and args.cuda_graph:
         suffix += "_graphs"
     Path(f"benchmarks/load_test_{model}{suffix}.md").write_text(report)

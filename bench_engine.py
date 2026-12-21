@@ -18,7 +18,7 @@ import torch
 
 from servellm.engine import Engine, SamplingParams
 from servellm.generation import generate_batch, stream
-from servellm.loader import load_model
+from servellm.loader import DTYPES, load_model, result_suffix
 
 
 def run(engine, prompts, params):
@@ -33,6 +33,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="weights/gpt2")
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--dtype", default="float32", choices=list(DTYPES))
     ap.add_argument("--requests", type=int, default=32)
     ap.add_argument("--concurrency", type=int, default=8)
     ap.add_argument("--quick", action="store_true")
@@ -42,7 +43,7 @@ def main():
 
     random.seed(0)
     torch.manual_seed(0)
-    model = load_model(args.model, device=args.device)
+    model = load_model(args.model, dtype=args.dtype, device=args.device)
     dev = next(model.parameters()).device
     vocab = model(torch.zeros(1, 1, dtype=torch.long, device=dev)).shape[-1]
     rand = lambda n: torch.randint(0, vocab, (n,)).tolist()
@@ -53,7 +54,7 @@ def main():
     lines = [f"# Serving engine benchmark: {Path(args.model).name}", "",
              f"{args.requests} requests, prompts 16-96 tokens, outputs 8-{max_out} tokens (different per request), "
              f"greedy, at most {args.concurrency} at once. Hardware: {platform.processor() or platform.machine()}, "
-             f"device {dev}, PyTorch {torch.__version__}.", ""]
+             f"device {dev}, {args.dtype}, PyTorch {torch.__version__}.", ""]
 
     # 1. throughput
     t0 = perf_counter()
@@ -111,7 +112,7 @@ def main():
         print(lines[-1], flush=True)
 
     Path("benchmarks").mkdir(exist_ok=True)
-    suffix = "" if args.device == "cpu" else "_" + args.device.split(":")[0]   # GPU results get their own file
+    suffix = result_suffix(args.device, args.dtype)          # GPU / half-precision results get their own file
     out = Path(f"benchmarks/engine_{Path(args.model).name}{suffix}.md")
     out.write_text("\n".join(lines) + "\n")
     print(f"\nSaved {out}")

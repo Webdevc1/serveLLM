@@ -8,6 +8,13 @@ from .llama import load_llama
 from .weights import load_gpt2
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
+SHORT = {"float32": "", "float16": "_fp16", "bfloat16": "_bf16"}
+
+
+def result_suffix(device: str, dtype: str = "float32") -> str:
+    """File-name suffix for benchmark results, so runs never overwrite each other:
+    CPU float32 -> '', GPU -> '_cuda', half precision adds '_fp16' / '_bf16'."""
+    return ("" if device == "cpu" else "_" + device.split(":")[0]) + SHORT[dtype]
 
 
 def load_model(path="weights/gpt2", dtype=torch.float32, device="cpu", quantize=None):
