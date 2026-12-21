@@ -3,4 +3,5 @@ __pycache__/
 .pytest_cache/
 .venv/
 *.pyc
-check_output.txt
+check_output*.txt
+gpu_setup_*.txt

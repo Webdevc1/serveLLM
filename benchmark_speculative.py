@@ -61,8 +61,9 @@ def main():
                         "Speedup depends on the size gap between the models and on the hardware: on a CPU the "
                         "target's forward pass is not as dominated by memory reads as on a GPU.", ""])
     Path("benchmarks").mkdir(exist_ok=True)
-    Path("benchmarks/speculative.md").write_text(report)
-    print("\nSaved benchmarks/speculative.md")
+    suffix = "" if args.device == "cpu" else "_" + args.device.split(":")[0]   # GPU results get their own file
+    Path(f"benchmarks/speculative{suffix}.md").write_text(report)
+    print(f"\nSaved benchmarks/speculative{suffix}.md")
 
 
 if __name__ == "__main__":

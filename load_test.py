@@ -1,6 +1,7 @@
 """Week 9: many users at once against the server, streaming.
 
   python load_test.py --spawn weights/gpt2           # starts the server itself, then stops it
+  python load_test.py --spawn weights/gpt2 --device cuda   # same, with the server on the GPU
   python load_test.py --url http://localhost:8000    # against a server you already started
 
 Reports, per concurrency level: time to first token (p50 / p95), time between tokens, and
@@ -71,13 +72,16 @@ def main():
     ap.add_argument("--concurrency", type=int, nargs="+", default=[1, 4, 8, 16])
     ap.add_argument("--max-tokens", type=int, default=48)
     ap.add_argument("--model-name", default=None, help="model name to send (needed for vLLM)")
+    ap.add_argument("--device", default="cpu", help="with --spawn: where the server runs")
+    ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"], help="with --spawn")
     args = ap.parse_args()
     global MODEL_NAME
     MODEL_NAME = args.model_name
 
     proc, url = None, args.url or f"http://127.0.0.1:{args.port}"
     if args.spawn:
-        proc = subprocess.Popen([sys.executable, "serve.py", "--model", args.spawn, "--port", str(args.port)])
+        proc = subprocess.Popen([sys.executable, "serve.py", "--model", args.spawn, "--port", str(args.port),
+                                 "--device", args.device, "--dtype", args.dtype])
         wait_ready(url)
     try:
         try:
@@ -99,11 +103,13 @@ def main():
             proc.terminate()
             proc.wait(timeout=30)
 
-    report = "\n".join([f"# Load test: {model}", "", f"Streaming chat requests, {args.max_tokens} tokens each, greedy.",
+    where = f" Server on {args.device}, {args.dtype}." if args.spawn else ""
+    report = "\n".join([f"# Load test: {model}", "", f"Streaming chat requests, {args.max_tokens} tokens each, greedy.{where}",
                         "", *rows, "", f"Engine stats after the run: `{json.dumps(metrics)}`", ""])
     Path("benchmarks").mkdir(exist_ok=True)
-    Path(f"benchmarks/load_test_{model}.md").write_text(report)
-    print(f"\nSaved benchmarks/load_test_{model}.md")
+    suffix = "" if args.device == "cpu" or not args.spawn else "_" + args.device.split(":")[0]   # GPU results get their own file
+    Path(f"benchmarks/load_test_{model}{suffix}.md").write_text(report)
+    print(f"\nSaved benchmarks/load_test_{model}{suffix}.md")
 
 
 if __name__ == "__main__":
