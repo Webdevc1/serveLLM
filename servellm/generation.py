@@ -11,12 +11,32 @@ def _device(model):
 
 @torch.no_grad()
 def stream(model, ids, max_new_tokens, temperature=0.0, top_k=None, top_p=None,
-           use_cache=True, generator=None, eos_id=None):
-    """Yields new token ids one at a time ([B, 1] each). Stops early at eos_id."""
+           use_cache=True, generator=None, eos_id=None, constraint=None):
+    """Yields new token ids one at a time ([B, 1] each). Stops early at eos_id.
+
+    constraint: a structured.JsonConstraint (batch size 1). Tokens that would break the JSON
+    are masked out before sampling, and generation stops as soon as the JSON is complete.
+    """
     max_len = model.max_len
     ids = ids[:, -max_len:].to(_device(model))
-    pick = lambda logits: sample_next(logits, temperature, top_k, top_p, generator)
-    is_end = lambda t: eos_id is not None and bool((t == eos_id).all())
+    if constraint is not None and ids.size(0) != 1:
+        raise ValueError("structured output works with one prompt at a time here; use the engine for batches")
+
+    def pick(logits):
+        if constraint is not None:
+            logits = constraint.apply(logits)
+        return sample_next(logits, temperature, top_k, top_p, generator)
+
+    def is_end(t):
+        if constraint is not None and int(t) == constraint.index.eos_id:
+            return True
+        return eos_id is not None and bool((t == eos_id).all())
+
+    def accept(t):                                   # True = the JSON is finished after this token
+        if constraint is None:
+            return False
+        constraint.advance(int(t))
+        return constraint.done
 
     if use_cache:
         cache = KVCache(model.n_layer)
@@ -25,8 +45,9 @@ def stream(model, ids, max_new_tokens, temperature=0.0, top_k=None, top_p=None,
             next_id = pick(logits[:, -1, :])
             if is_end(next_id):
                 return
+            finished = accept(next_id)
             yield next_id
-            if cache.length >= max_len:
+            if finished or cache.length >= max_len:
                 return
             logits = model(next_id, cache)           # DECODE: only the one new token
     else:
@@ -35,7 +56,10 @@ def stream(model, ids, max_new_tokens, temperature=0.0, top_k=None, top_p=None,
             next_id = pick(logits[:, -1, :])
             if is_end(next_id):
                 return
+            finished = accept(next_id)
             yield next_id
+            if finished:
+                return
             ids = torch.cat([ids, next_id], dim=1)
 
 
