@@ -74,6 +74,7 @@ def main():
     ap.add_argument("--model-name", default=None, help="model name to send (needed for vLLM)")
     ap.add_argument("--device", default="cpu", help="with --spawn: where the server runs")
     ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"], help="with --spawn")
+    ap.add_argument("--cuda-graph", action="store_true", help="with --spawn: server replays CUDA graphs")
     args = ap.parse_args()
     global MODEL_NAME
     MODEL_NAME = args.model_name
@@ -81,7 +82,8 @@ def main():
     proc, url = None, args.url or f"http://127.0.0.1:{args.port}"
     if args.spawn:
         proc = subprocess.Popen([sys.executable, "serve.py", "--model", args.spawn, "--port", str(args.port),
-                                 "--device", args.device, "--dtype", args.dtype])
+                                 "--device", args.device, "--dtype", args.dtype]
+                                + (["--cuda-graph"] if args.cuda_graph else []))
         wait_ready(url)
     try:
         try:
@@ -103,11 +105,13 @@ def main():
             proc.terminate()
             proc.wait(timeout=30)
 
-    where = f" Server on {args.device}, {args.dtype}." if args.spawn else ""
+    where = f" Server on {args.device}, {args.dtype}{', CUDA graphs' if args.cuda_graph else ''}." if args.spawn else ""
     report = "\n".join([f"# Load test: {model}", "", f"Streaming chat requests, {args.max_tokens} tokens each, greedy.{where}",
                         "", *rows, "", f"Engine stats after the run: `{json.dumps(metrics)}`", ""])
     Path("benchmarks").mkdir(exist_ok=True)
     suffix = "" if args.device == "cpu" or not args.spawn else "_" + args.device.split(":")[0]   # GPU results get their own file
+    if args.spawn and args.cuda_graph:
+        suffix += "_graphs"
     Path(f"benchmarks/load_test_{model}{suffix}.md").write_text(report)
     print(f"\nSaved benchmarks/load_test_{model}{suffix}.md")
 

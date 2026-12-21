@@ -87,11 +87,13 @@ class EngineLoop:
 
 
 def create_app(model_path: str, device="cpu", dtype="float32", quantize=None,
-               kv_cache_mb=256, max_batch_tokens=512) -> FastAPI:
+               kv_cache_mb=256, max_batch_tokens=512, cuda_graphs=False) -> FastAPI:
     model = load_model(model_path, dtype=dtype, device=device, quantize=quantize)
     tok = Tokenizer(model_path)
     model_name = Path(model_path).name
-    loop = EngineLoop(Engine(model, kv_cache_mb=kv_cache_mb, max_batch_tokens=max_batch_tokens))
+    engine = Engine(model, kv_cache_mb=kv_cache_mb, max_batch_tokens=max_batch_tokens, cuda_graphs=cuda_graphs)
+    engine.capture_graphs()                      # Week 14: record decode graphs before serving anyone
+    loop = EngineLoop(engine)
     app = FastAPI(title="ServeLLM")
 
     @app.get("/health")

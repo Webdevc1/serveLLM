@@ -25,9 +25,11 @@ def main():
     parser.add_argument("--max-batch-tokens", type=int, default=512)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--cuda-graph", action="store_true", help="replay decode steps as CUDA graphs (GPU)")
     args = parser.parse_args()
     app = create_app(args.model, device=args.device, dtype=args.dtype, quantize=args.quantize,
-                     kv_cache_mb=args.kv_cache_mb, max_batch_tokens=args.max_batch_tokens)
+                     kv_cache_mb=args.kv_cache_mb, max_batch_tokens=args.max_batch_tokens,
+                     cuda_graphs=args.cuda_graph)
     uvicorn.run(app, host=args.host, port=args.port)
 
 
