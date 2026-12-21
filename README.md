@@ -1,6 +1,6 @@
 # ServeLLM
 
-[![tests](https://github.com/Webdevc1/servellm/actions/workflows/tests.yml/badge.svg)](https://github.com/Webdevc1/servellm/actions/workflows/tests.yml)
+[![tests](https://github.com/Webdevc1/serveLLM/actions/workflows/tests.yml/badge.svg)](https://github.com/Webdevc1/serveLLM/actions/workflows/tests.yml)
 
 An LLM inference engine built from scratch in PyTorch: the model maths, the KV cache, a
 continuous-batching scheduler, a paged KV cache with prefix caching, quantization, Triton
@@ -78,7 +78,8 @@ in float16. The numbers below are copied from the files they write in `benchmark
 
 The CPU run scored perplexity on 8,000 tokens and the GPU run on 20,000, so their baselines differ (42.18 and 37.73).
 Speculative decoding gives exactly the same tokens as the target model alone in every float32 run and in the
-float16 runs without CUDA graphs; for the float16 1.7B runs with graphs, see the end of the Week 15 section.
+float16 runs without CUDA graphs. The float16 1.7B runs with graphs differ from it because half precision
+tipped a near-tie (end of the Week 15 section).
 
 ### Where the time goes on the GPU
 
@@ -151,10 +152,14 @@ one-token-at-a-time decoding near 75 tokens/s; speculative decoding gets past th
 read of the weights yields more than one token.
 
 **Same output?** Every float32 run, and the float16 runs on SmolLM2-360M, match token for token. On the
-1.7B model in float16, the CUDA-graph runs (the graphed target alone included) drift from the plain run
-somewhere in their 96 tokens, while speculative decoding without graphs still matches it exactly.
-`check_divergence.py` finds the first token where they part and how close the model's top two choices
-were there.
+1.7B model in float16, the graphed target alone differs from the plain run on one of the three prompts,
+from token 55 of 96, and the graphed speculative runs check their guesses with that same graphed target.
+`check_divergence.py` shows why the target parts: at that token the model's top two choices (" it" and
+" a") scored 0.016 apart, one float16 rounding step, while the median gap between first and second choice
+across that answer is 4.16. The graphed and plain paths add the same numbers in a
+different order, and in half precision that rounding tipped a near-tie. The plain path agrees with a full
+recompute without any cache, and speculative decoding without graphs matches it exactly, so speculation
+itself changes nothing ([result](benchmarks/divergence_smollm2-1.7b_cuda_fp16.md)).
 
 ### Reproduce
 
@@ -171,6 +176,7 @@ Every number comes from a script in this repo. Results land in `benchmarks/`; ad
 | ServeLLM vs Hugging Face transformers | `compare_hf.py` | `benchmarks/vs_hf_*.md` |
 | Latency and throughput with many users | `load_test.py --spawn weights/gpt2` | `benchmarks/load_test_*.md` |
 | Does forcing JSON help a small model? Validity and extraction accuracy, with and without | `bench_structured.py` | `benchmarks/structured*.md` |
+| Where do two decoding paths part, and was it a near-tie? (GPU) | `check_divergence.py` | `benchmarks/divergence_*.md` |
 
 vLLM and llama.cpp comparisons: [docs/COMPARISON.md](docs/COMPARISON.md).
 

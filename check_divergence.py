@@ -8,12 +8,13 @@ a different order); a large gap, or a difference at the very first token, would 
     python check_divergence.py [--model weights/smollm2-1.7b] [--tokens 96]
 """
 import argparse
+from pathlib import Path
 
 import torch
 
 from benchmark_speculative import PROMPTS
 from servellm.generation import stream
-from servellm.loader import load_model
+from servellm.loader import load_model, result_suffix
 from servellm.tokenizer import Tokenizer
 
 
@@ -26,9 +27,13 @@ def main():
 
     tok = Tokenizer(args.model)
     model = load_model(args.model, dtype=args.dtype, device="cuda")
-    print(f"{args.model}, {args.dtype}, {args.tokens} greedy tokens per prompt\n")
-    print("| Prompt | First different token | Plain picks | Graph picks | Gap there | Median gap | Plain = full recompute |")
-    print("| --- | --- | --- | --- | --- | --- | --- |")
+    name = Path(args.model).name
+    lines = [f"# Where plain and CUDA-graph decoding part: {name}", "",
+             f"{args.tokens} greedy tokens per prompt, cuda, {args.dtype}.", "",
+             "| Prompt | First different token | Plain picks | Graph picks | Gap there | Median gap | Plain = full recompute |",
+             "| --- | --- | --- | --- | --- | --- | --- |"]
+    for line in lines:
+        print(line, flush=True)
     for p in PROMPTS:
         ids = torch.tensor([tok.encode(tok.format_chat([{"role": "user", "content": p}]))])
         plain = [t.item() for t in stream(model, ids, args.tokens)]
@@ -47,14 +52,22 @@ def main():
         i = next((j for j in range(min(len(plain), len(graph))) if plain[j] != graph[j]), None)
         if i is None:
             same = "identical" if len(plain) == len(graph) else f"same until one stops at {min(len(plain), len(graph))}"
-            print(f"| {p[:32]} | {same} | - | - | - | {median:.2f} | {agree} |")
+            lines.append(f"| {p[:32]} | {same} | - | - | - | {median:.2f} | {agree} |")
+            print(lines[-1], flush=True)
             continue
         a, b = plain[i], graph[i]
         gap = (scores[i, a] - scores[i, b]).item()
-        print(f"| {p[:32]} | {i + 1} of {len(plain)} | {tok.decode([a])!r} | {tok.decode([b])!r} | "
-              f"{gap:.3f} | {median:.2f} | {agree} |")
-    print("\nGap = how much higher the plain path's choice scored than the graph path's choice, in logits.")
-    print("Half precision keeps about 3 significant digits, so scores near 20 are rounded in steps of about 0.016.")
+        lines.append(f"| {p[:32]} | {i + 1} of {len(plain)} | {tok.decode([a])!r} | {tok.decode([b])!r} | "
+                     f"{gap:.3f} | {median:.2f} | {agree} |")
+        print(lines[-1], flush=True)
+    lines += ["", "Gap = how much higher the plain path's choice scored than the graph path's choice, in logits. "
+              "Median gap = the usual distance between the model's first and second choice over all positions. "
+              "Half precision keeps about 3 significant digits, so scores near 20 are rounded in steps of about 0.016.", ""]
+    print("\n".join(lines[-3:]))
+    out = Path(f"benchmarks/divergence_{name}{result_suffix('cuda', args.dtype)}.md")
+    out.parent.mkdir(exist_ok=True)
+    out.write_text("\n".join(lines), encoding="utf-8")
+    print(f"Saved {out}")
 
 
 if __name__ == "__main__":
