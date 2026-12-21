@@ -6,9 +6,10 @@
 
 | Method | Time (s) | Useful tokens/s | Speedup |
 | --- | --- | --- | --- |
-| One request at a time | 26.86 | 93.8 | 1.0x |
-| Static batching | 5.53 | 455.7 | 4.9x |
-| Continuous batching | 20.27 | 124.2 | 1.3x |
+| One request at a time | 24.57 | 102.5 | 1.0x |
+| Static batching | 5.27 | 477.8 | 4.7x |
+| Continuous batching | 4.94 | 509.8 | 5.0x |
+| Continuous batching + CUDA graphs (328 of 352 steps replayed) | 2.09 | 1205.9 | 11.8x |
 
 ## KV cache memory
 
@@ -20,5 +21,5 @@
 
 | Prefix cache | Time (s) | Mean time to first token (ms) | Prompt tokens served from cache |
 | --- | --- | --- | --- |
-| off | 1.12 | 404 | 0% |
-| on | 0.88 | 269 | 88% |
+| off | 0.32 | 136 | 0% |
+| on | 0.22 | 91 | 88% |
