@@ -160,7 +160,7 @@ class Llama(nn.Module):
 
     def hidden(self, idx, ctx):
         pos = ctx.positions
-        if pos.max().item() >= self.max_len:
+        if getattr(ctx, "check_length", True) and pos.max().item() >= self.max_len:   # see model.py
             raise ValueError(f"Text too long: this model reads at most {self.max_len} tokens")
         x = self.model.embed_tokens(idx)                 # no position vector added: RoPE handles it
         cos, sin = rope_tables(pos, self.cfg.head_dim, self.cfg.rope_theta, x.dtype)

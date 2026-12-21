@@ -1,7 +1,7 @@
 """Measures how much the KV cache speeds up generation.
 
   python benchmark.py                 # prints a table and saves benchmarks/kv_cache.md
-  python benchmark.py --device cuda   # same on the GPU, saves benchmarks/kv_cache_cuda.md
+  python benchmark.py --device cuda   # same on the GPU (plus CUDA graphs), saves benchmarks/kv_cache_cuda.md
 
 TTFT = time to first token (how long the user waits before anything appears).
 Decode speed = new tokens per second after the first one.
@@ -24,8 +24,8 @@ def sync(model):
         torch.cuda.synchronize()
 
 
-def run(model, ids, new_tokens, use_cache):
-    gen = stream(model, ids, new_tokens, use_cache=use_cache)
+def run(model, ids, new_tokens, use_cache, cuda_graph=False):
+    gen = stream(model, ids, new_tokens, use_cache=use_cache, cuda_graph=cuda_graph)
     t0 = perf_counter()
     next(gen)
     sync(model)
@@ -56,12 +56,19 @@ def main():
         n = min(n, cfg.n_positions - args.new_tokens)
         ids = torch.randint(0, cfg.vocab_size, (1, n))
         results = {}
-        for use_cache in (False, True):
-            ttft, tps, total = run(model, ids, args.new_tokens, use_cache)
-            results[use_cache] = tps
-            rows.append(f"| {n} | {'on' if use_cache else 'off'} | {ttft * 1000:.0f} | {tps:.1f} | {total:.2f} |")
+        modes = [("off", False, False), ("on", True, False)]
+        if args.device.startswith("cuda"):
+            modes.append(("on + CUDA graph", True, True))
+            run(model, ids, args.new_tokens, True, cuda_graph=True)      # warm-up: records the graph
+        for label, use_cache, graph in modes:
+            ttft, tps, total = run(model, ids, args.new_tokens, use_cache, cuda_graph=graph)
+            results[label] = tps
+            rows.append(f"| {n} | {label} | {ttft * 1000:.0f} | {tps:.1f} | {total:.2f} |")
             print(rows[-1], flush=True)
-        speedups.append(f"- {n}-token prompt: decode is {results[True] / results[False]:.1f}x faster with the KV cache")
+        line = f"- {n}-token prompt: decode is {results['on'] / results['off']:.1f}x faster with the KV cache"
+        if "on + CUDA graph" in results:
+            line += f", and {results['on + CUDA graph'] / results['on']:.1f}x faster again with CUDA graphs"
+        speedups.append(line)
 
     if args.device.startswith("cuda"):
         hardware = f"{torch.cuda.get_device_name()}, PyTorch {torch.__version__}"

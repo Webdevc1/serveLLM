@@ -11,11 +11,43 @@ The output is EXACTLY what the target alone would produce:
             the leftover distribution max(0, p_target - p_draft). (Leviathan et al., 2023)
 
 Draft and target must share a tokenizer, e.g. SmolLM2-135M drafting for SmolLM2-360M.
+
+With cuda_graph=True (Week 13, GPU only) both models decode by replaying CUDA graphs: one for
+the draft's 1-token steps and one for the target's (k+1)-token verify step. Rolling back
+rejected guesses costs nothing there: the position simply moves back.
 """
 import torch
 import torch.nn.functional as F
 
 from .cache import KVCache
+
+
+class _Cached:
+    """A model plus its KV cache, behind one small interface: call with new tokens, read
+    .length, truncate(n). Normal growing cache, or (cuda_graph) a static one with graphs."""
+
+    def __init__(self, model, cuda_graph=False, max_len=None, step_sizes=(1,), role="main"):
+        self.model, self.length = model, 0
+        if cuda_graph:
+            from .cuda_graph import get_decoder
+            self.dec, self.cache = get_decoder(model, 1, max_len, step_sizes, role), None
+        else:
+            self.dec, self.cache = None, KVCache(model.n_layer)
+
+    def __call__(self, x):
+        if self.dec is None:
+            out = self.model(x, self.cache)
+        elif self.length == 0:
+            out = self.dec.prefill(x)
+        else:
+            out = self.dec.run(x, self.length)
+        self.length += x.shape[1]
+        return out
+
+    def truncate(self, n):
+        if self.cache is not None:
+            self.cache.truncate(n)
+        self.length = n
 
 
 def _draw(dist, generator):
@@ -26,18 +58,26 @@ def _draw(dist, generator):
 
 @torch.no_grad()
 def speculative_generate(target, draft, ids, max_new_tokens, k=4, temperature=0.0,
-                         generator=None, eos_id=None):
+                         generator=None, eos_id=None, cuda_graph=False):
     """Returns (new token ids, stats).  ids: [1, T] prompt."""
     dev = next(target.parameters()).device
     ids = ids.to(dev)
-    tc, dc = KVCache(target.n_layer), KVCache(draft.n_layer)
+    limit = min(target.max_len, draft.max_len)
+    if cuda_graph:
+        from .cuda_graph import bucket_len
+        room = bucket_len(ids.shape[1] + max_new_tokens + k + 1, limit)
+        tc = _Cached(target, True, room, step_sizes=(k + 1,), role="target")
+        dc = _Cached(draft, True, room, step_sizes=(1,), role="draft")
+    else:
+        tc, dc = _Cached(target), _Cached(draft)
     if ids.shape[1] > 1:                       # both caches hold every token except the last one
-        target(ids[:, :-1], tc)
-        draft(ids[:, :-1], dc)
+        tc(ids[:, :-1])
+        dc(ids[:, :-1])
     last = ids[:, -1:]
     probs = lambda logits: F.softmax(logits.float() / temperature, dim=-1)
     out, proposed, accepted, target_calls = [], 0, 0, 0
-    limit = min(target.max_len, draft.max_len)
+    if cuda_graph:
+        limit = min(limit, room)
 
     while len(out) < max_new_tokens:
         L0 = tc.length
@@ -48,7 +88,7 @@ def speculative_generate(target, draft, ids, max_new_tokens, k=4, temperature=0.
         # 1. The draft proposes kk tokens, one at a time.
         x, drafts, q_dists = last, [], []
         for _ in range(kk):
-            lg = draft(x, dc)[0, -1]
+            lg = dc(x)[0, -1]
             if temperature == 0:
                 d = lg.argmax().item()
             else:
@@ -60,7 +100,7 @@ def speculative_generate(target, draft, ids, max_new_tokens, k=4, temperature=0.
 
         # 2. The target scores [last, d1, ..., dkk] in ONE forward pass.
         cand = torch.cat([last, torch.tensor([drafts], device=dev, dtype=last.dtype)], dim=1) if drafts else last
-        t_logits = target(cand, tc)[0]                       # [kk + 1, vocab]
+        t_logits = tc(cand)[0]                               # [kk + 1, vocab]
         target_calls += 1
 
         # 3. Keep the longest run of guesses the target agrees with.
@@ -92,9 +132,9 @@ def speculative_generate(target, draft, ids, max_new_tokens, k=4, temperature=0.
         if n < kk:
             dc.truncate(L0 + 1 + n)
         elif kk > 0:
-            draft(torch.tensor([[drafts[-1]]], device=dev), dc)  # the draft never saw its last guess
+            dc(torch.tensor([[drafts[-1]]], device=dev))          # the draft never saw its last guess
         else:
-            draft(last, dc)
+            dc(last)
 
         if eos_id is not None and eos_id in new:
             out += new[:new.index(eos_id)]
