@@ -25,7 +25,9 @@ def test_cached_logits_match_full_forward(model):
     model(ids[:, :5], cache)                           # prefill the first 5 tokens
     for t in range(5, ids.shape[1]):                   # then feed the rest one by one
         step = model(ids[:, t:t + 1], cache)
-        assert (step[0, -1] - full[0, t]).abs().max().item() < 1e-4
+        # The step and the full pass multiply matrices of different shapes, so float32 rounds their sums
+        # differently. GPT-2's logits are around 100 in size: allow 1e-5 of each value on top of 1e-4.
+        torch.testing.assert_close(step[0, -1], full[0, t], rtol=1e-5, atol=1e-4)
 
 
 def test_greedy_text_same_with_and_without_cache(model):
