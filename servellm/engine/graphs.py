@@ -17,6 +17,7 @@ read before the next replays, so their scratch memory can overlap.
 """
 import torch
 
+from .. import kernels
 from .paged_cache import PagedContext, PagedKVCache
 
 BATCH_SIZES = (1, 2, 4, 8, 16, 32, 64)
@@ -42,12 +43,18 @@ class DecodeGraphs:
         self.model, self.kv, self.trash, self.max_blocks = model, kv, trash, max_blocks
         self.device, self.warmup = p.device, warmup
         self.bs = kv.block_size
+        # With the PagedAttention kernel, work depends on each sequence's real length, not on the
+        # table width, so one width (the widest) per batch size is enough: 7 graphs, not 35.
+        probe = torch.empty(1, 1, model.head_dim, dtype=p.dtype, device=p.device)
+        self.fixed_width = kernels.paged_ok(probe, self.bs)
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs = {}
         self.replays = 0
 
     # ---- sizes ----
     def width(self, n_blocks: int) -> int:
+        if self.fixed_width:
+            return self.max_blocks
         w = MIN_BLOCKS
         while w < n_blocks:
             w *= 2
@@ -92,11 +99,13 @@ class DecodeGraphs:
         top = next((b for b in BATCH_SIZES if b >= max_seqs), BATCH_SIZES[-1])
         widths, w = [], MIN_BLOCKS
         limit = self.max_blocks if max_blocks is None else min(max_blocks, self.max_blocks)
-        while True:
+        while not self.fixed_width:
             widths.append(min(w, self.max_blocks))
             if w >= limit:
                 break
             w *= 2
+        if self.fixed_width:
+            widths = [self.max_blocks]
         for batch in reversed([b for b in BATCH_SIZES if b <= top]):
             for width in reversed(widths):
                 self.capture(batch, width)

@@ -1,4 +1,4 @@
-"""Week 8: Triton kernels vs PyTorch. Needs an NVIDIA GPU with Triton installed.
+"""Weeks 8 and 15: Triton kernels vs PyTorch. Needs an NVIDIA GPU with Triton installed.
 
   python bench_kernels.py
 """
@@ -56,6 +56,30 @@ def main():
         a, s, b = timed(naive, 20), timed(sdpa, 20), timed(tri, 20)
         rows.append(f"| Attention (naive) | 16 heads x {T} tokens | {a:.3f} | {b:.3f} | {a / b:.1f}x | {err:.1e} |")
         rows.append(f"| Attention (PyTorch SDPA) | 16 heads x {T} tokens | {s:.3f} | {b:.3f} | {s / b:.1f}x | - |")
+
+    # Week 15: PagedAttention decode. 32 sequences of different lengths (64 to 1024 tokens), one new
+    # token each, GPT-2-sized heads. PyTorch (Week 14): gather every sequence's blocks into a padded
+    # copy, then masked attention. Triton: read the blocks in place, only up to each sequence's length.
+    torch.manual_seed(0)
+    G, H, KV, D, BS = 32, 12, 12, 64, 16
+    lens = torch.randint(64, 1025, (G,), device=dev)
+    width = 1024 // BS
+    kc = torch.randn(G * width + 1, KV, BS, D, device=dev, dtype=dt)
+    vc = torch.randn_like(kc)
+    tables = torch.randperm(G * width, device=dev)[:G * width].view(G, width)
+    q = torch.randn(G, H, D, device=dev, dtype=dt)
+    blocked = (torch.arange(width * BS, device=dev)[None, :] >= lens[:, None])[:, None, None, :]
+
+    def gathered():
+        k = kc[tables].permute(0, 2, 1, 3, 4).reshape(G, KV, width * BS, D)
+        v = vc[tables].permute(0, 2, 1, 3, 4).reshape(G, KV, width * BS, D)
+        return dense_attention(q[:, :, None], k, v, blocked)[:, :, 0]
+
+    paged = lambda: kernels.paged_decode_attention(q, kc, vc, tables, lens)
+    err = (gathered().float() - paged().float()).abs().max().item()
+    a, b = timed(gathered, 20), timed(paged, 20)
+    rows.append(f"| Paged attention, decode | {G} seqs x 64-1024 tokens, {H} heads | {a:.3f} | {b:.3f} | "
+                f"{a / b:.1f}x | {err:.1e} |")
 
     for r in rows:
         print(r)

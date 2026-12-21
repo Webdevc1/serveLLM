@@ -10,7 +10,7 @@ from time import perf_counter
 import torch
 
 from servellm.generation import stream
-from servellm.loader import DTYPES, load_model
+from servellm.loader import DTYPES, load_model, result_suffix
 from servellm.tokenizer import Tokenizer
 
 
@@ -59,7 +59,7 @@ def main():
     report = "\n".join([f"# ServeLLM vs Hugging Face: {name}", "", f"Batch 1, greedy, {args.tokens} new tokens, "
                         f"{args.dtype} on {args.device}.", "", *rows, "", f"Identical tokens: **{same}**", ""])
     Path("benchmarks").mkdir(exist_ok=True)
-    suffix = "" if args.device == "cpu" else "_" + args.device.split(":")[0]   # GPU results get their own file
+    suffix = result_suffix(args.device, args.dtype)          # GPU / half-precision results get their own file
     Path(f"benchmarks/vs_hf_{name}{suffix}.md").write_text(report)
     print(f"Saved benchmarks/vs_hf_{name}{suffix}.md")
 

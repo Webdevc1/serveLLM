@@ -13,6 +13,7 @@ import time
 
 import torch
 
+from .. import kernels
 from ..sampling import sample_next
 from .block_manager import BlockManager, cdiv
 from .graphs import DecodeGraphs
@@ -24,7 +25,7 @@ from .sequence import SamplingParams, Sequence, StepEvent
 class Engine:
     def __init__(self, model, kv_cache_mb: float = 256, block_size: int = 16, max_batch_tokens: int = 512,
                  max_seqs: int = 64, prefix_caching: bool = True, num_blocks: int | None = None,
-                 cuda_graphs: bool = False, graph_max_tokens: int = 1024):
+                 cuda_graphs: bool = False, graph_max_tokens: int | None = None):
         self.model = model
         p = next(p for p in model.parameters() if p.is_floating_point())
         self.device, self.dtype = p.device, p.dtype
@@ -39,6 +40,9 @@ class Engine:
         self.bm = BlockManager(num_blocks, block_size, prefix_caching)
         self.graphs = None
         if cuda_graphs:
+            if graph_max_tokens is None:   # the PagedAttention kernel makes long tables cheap to attend
+                probe = torch.empty(1, 1, model.head_dim, dtype=self.dtype, device=self.device)
+                graph_max_tokens = 2048 if kernels.paged_ok(probe, block_size) else 1024
             max_blocks = cdiv(min(graph_max_tokens, model.max_len), block_size)
             self.graphs = DecodeGraphs(model, self.kv, trash=num_blocks, max_blocks=max_blocks)
         self.scheduler = Scheduler(self.bm, max_batch_tokens, max_seqs)
