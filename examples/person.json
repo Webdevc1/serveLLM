@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "name": {"type": "string"},
+    "age": {"type": "integer"},
+    "city": {"type": "string"},
+    "job": {"type": "string"},
+    "skills": {"type": "array", "items": {"type": "string"}, "maxItems": 5}
+  },
+  "required": ["name", "age", "city", "job", "skills"]
+}

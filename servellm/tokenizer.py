@@ -28,6 +28,38 @@ class Tokenizer:
     def encode(self, text):
         return self._encode(text)
 
+    def vocab_strings(self):
+        """The text of every token id (None for special tokens and partial characters).
+        Used by structured output to know which tokens keep the JSON valid."""
+        if getattr(self, "_vocab_strings", None) is None:
+            self._vocab_strings = self._make_vocab_strings()
+        return self._vocab_strings
+
+    def _make_vocab_strings(self):
+        out = []
+        if hasattr(self, "_tok"):
+            for i in range(self._tok.get_vocab_size(with_added_tokens=True)):
+                s = self._tok.decode([i], skip_special_tokens=True)
+                out.append(s if s and "\ufffd" not in s else None)
+            return out
+        import tiktoken
+        enc = tiktoken.get_encoding("gpt2")
+        for i in range(enc.n_vocab):
+            if i == self.eos_id:
+                out.append(None)
+                continue
+            try:
+                out.append(enc.decode_single_token_bytes(i).decode("utf-8"))
+            except (UnicodeDecodeError, KeyError):
+                out.append(None)
+        return out
+
+    def token_index(self):
+        if getattr(self, "_token_index", None) is None:
+            from .structured import TokenIndex
+            self._token_index = TokenIndex(self.vocab_strings(), self.eos_id)
+        return self._token_index
+
     def decode(self, ids):
         return self._decode(ids)
 

@@ -1,4 +1,5 @@
 """The engine: one step() = schedule, run the model once over every scheduled token, sample."""
+import dataclasses
 import itertools
 import time
 
@@ -37,6 +38,8 @@ class Engine:
             raise ValueError(f"Prompt is {len(prompt)} tokens; the model's limit is {self.model.max_len - 1}")
         if self.bm.blocks_needed(len(prompt) + 1) > self.bm.num_blocks:
             raise ValueError("Prompt doesn't fit in the KV cache; increase kv_cache_mb")
+        if params.constraint is not None:          # each sequence tracks its own position in the JSON
+            params = dataclasses.replace(params, constraint=params.constraint.fresh())
         seq = Sequence(next(self._ids), prompt, params)
         self.scheduler.add(seq)
         return seq
@@ -88,15 +91,24 @@ class Engine:
         now = time.perf_counter()
         for i, seq in enumerate(sample_seqs):
             p = seq.params
-            token = sample_next(logits[i:i + 1], p.temperature, p.top_k, p.top_p, seq.generator).item()
+            row = logits[i:i + 1]
+            if p.constraint is not None:
+                row = p.constraint.apply(row)
+            token = sample_next(row, p.temperature, p.top_k, p.top_p, seq.generator).item()
             if seq.first_token_at is None:
                 seq.first_token_at = now
-            if token in p.stop_token_ids:
+            if token in p.stop_token_ids or (p.constraint is not None and token == p.constraint.index.eos_id):
                 self.scheduler.finish(seq, "stop")
                 events.append(StepEvent(seq.id, None, True, "stop"))
                 continue
             seq.output.append(token)
-            reason = "length" if (len(seq.output) >= p.max_tokens or seq.num_tokens >= self.model.max_len) else None
+            json_done = False
+            if p.constraint is not None:
+                p.constraint.advance(token)
+                json_done = p.constraint.done
+            reason = "stop" if json_done else None
+            if reason is None and (len(seq.output) >= p.max_tokens or seq.num_tokens >= self.model.max_len):
+                reason = "length"
             if reason:
                 self.scheduler.finish(seq, reason)
             events.append(StepEvent(seq.id, token, reason is not None, reason))

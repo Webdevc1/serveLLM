@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from .engine import Engine, SamplingParams, StepEvent
 from .loader import load_model
+from .structured import SchemaError, make_constraint
 from .tokenizer import Detokenizer, Tokenizer
 
 
@@ -34,6 +35,7 @@ class ChatRequest(BaseModel):
     top_k: int | None = Field(None, ge=1)
     seed: int | None = None
     stream: bool = False
+    response_format: dict | None = None    # {"type": "json_object"} or {"type": "json_schema", "json_schema": {"schema": {...}}}
 
 
 class EngineLoop:
@@ -104,14 +106,42 @@ def create_app(model_path: str, device="cpu", dtype="float32", quantize=None,
     def models():
         return {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "servellm"}]}
 
+    def structured(req, messages):
+        """OpenAI-style response_format -> (constraint or None, messages with a JSON instruction)."""
+        rf = req.response_format or {"type": "text"}
+        kind = rf.get("type", "text")
+        if kind == "text":
+            return None, messages
+        if kind not in ("json_object", "json_schema"):
+            raise HTTPException(400, f"response_format type {kind!r} is not supported")
+        schema = None
+        if kind == "json_schema":
+            schema = (rf.get("json_schema") or {}).get("schema")
+            if not isinstance(schema, dict):
+                raise HTTPException(400, "response_format.json_schema.schema must be a JSON schema object")
+        try:
+            constraint = make_constraint(schema, tok)
+        except SchemaError as e:
+            raise HTTPException(400, f"unsupported JSON schema: {e}")
+        # The mask guarantees valid JSON; telling the model the schema makes the CONTENT good too.
+        hint = "Reply with JSON only." if schema is None else \
+            "Reply with JSON only, matching this JSON schema: " + json.dumps(schema)
+        if messages and messages[0]["role"] == "system":
+            messages = [{"role": "system", "content": messages[0]["content"] + "\n\n" + hint}] + messages[1:]
+        else:
+            messages = [{"role": "system", "content": hint}] + messages
+        return constraint, messages
+
     @app.post("/v1/chat/completions")
     def chat(req: ChatRequest):
-        prompt_ids = tok.encode(tok.format_chat([m.model_dump() for m in req.messages]))
+        constraint, messages = structured(req, [m.model_dump() for m in req.messages])
+        prompt_ids = tok.encode(tok.format_chat(messages))
         if len(prompt_ids) >= model.max_len:
             raise HTTPException(400, f"Prompt is {len(prompt_ids)} tokens; the limit is {model.max_len - 1}")
         params = SamplingParams(max_tokens=min(req.max_tokens, model.max_len - len(prompt_ids)),
                                 temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, seed=req.seed,
-                                stop_token_ids=(tok.eos_id,) if tok.eos_id is not None else ())
+                                stop_token_ids=(tok.eos_id,) if tok.eos_id is not None else (),
+                                constraint=constraint)
         try:
             seq, q = loop.submit(prompt_ids, params)
         except ValueError as e:

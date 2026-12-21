@@ -1,5 +1,6 @@
 import time
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -12,6 +13,7 @@ class SamplingParams:
     top_p: float | None = None
     seed: int | None = None
     stop_token_ids: tuple = ()
+    constraint: Any = None      # structured.JsonConstraint: restrict output to JSON matching a schema
 
 
 @dataclass
