@@ -68,6 +68,7 @@ $ref.
   with `finish_reason: "length"`.
 
 ## Limits, honestly
-- Paged attention loops over sequences in Python. A production engine does it in one GPU kernel.
+- Decode attention reads the paged cache with one Triton kernel (Week 15), but prompt chunks still gather
+  their blocks into a dense tensor and are attended one sequence at a time.
 - Quantized weights are dequantized before each matmul. That saves memory but not time without a fused kernel.
 - One engine step runs at a time. There's no tensor parallelism across GPUs.

@@ -1,15 +1,15 @@
 # Serving engine benchmark: gpt2
 
-32 requests, prompts 16-96 tokens, outputs 8-128 tokens (different per request), greedy, at most 8 at once. Hardware: AMD64 Family 25 Model 117 Stepping 2, AuthenticAMD, device cuda:0, PyTorch 2.15.0+cu132.
+32 requests, prompts 16-96 tokens, outputs 8-128 tokens (different per request), greedy, at most 8 at once. Hardware: AMD64 Family 25 Model 117 Stepping 2, AuthenticAMD, device cuda:0, float32, PyTorch 2.15.0+cu132.
 
 ## Throughput
 
 | Method | Time (s) | Useful tokens/s | Speedup |
 | --- | --- | --- | --- |
-| One request at a time | 24.57 | 102.5 | 1.0x |
-| Static batching | 5.27 | 477.8 | 4.7x |
-| Continuous batching | 4.94 | 509.8 | 5.0x |
-| Continuous batching + CUDA graphs (328 of 352 steps replayed) | 2.09 | 1205.9 | 11.8x |
+| One request at a time | 31.00 | 81.3 | 1.0x |
+| Static batching | 6.75 | 373.2 | 4.6x |
+| Continuous batching | 4.16 | 605.1 | 7.4x |
+| Continuous batching + CUDA graphs (328 of 352 steps replayed) | 1.85 | 1360.3 | 16.7x |
 
 ## KV cache memory
 
@@ -21,5 +21,5 @@
 
 | Prefix cache | Time (s) | Mean time to first token (ms) | Prompt tokens served from cache |
 | --- | --- | --- | --- |
-| off | 0.32 | 136 | 0% |
-| on | 0.22 | 91 | 88% |
+| off | 0.39 | 177 | 0% |
+| on | 0.25 | 114 | 88% |

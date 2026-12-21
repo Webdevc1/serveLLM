@@ -1,9 +1,19 @@
 # ServeLLM
 
+[![tests](https://github.com/Webdevc1/servellm/actions/workflows/tests.yml/badge.svg)](https://github.com/Webdevc1/servellm/actions/workflows/tests.yml)
+
 An LLM inference engine built from scratch in PyTorch: the model maths, the KV cache, a
 continuous-batching scheduler, a paged KV cache with prefix caching, quantization, Triton
-kernels, speculative decoding, and an OpenAI-compatible streaming API. Every optimization is
-tested to leave the output unchanged and benchmarked to show what it buys.
+kernels (including PagedAttention), CUDA graphs, speculative decoding, structured JSON output,
+and an OpenAI-compatible streaming API. Every optimization is tested to leave the output
+unchanged and benchmarked to show what it buys.
+
+![ServeLLM answering one user, then eight users at once](docs/demo.gif)
+
+A real recording: SmolLM2-360M in float16 with CUDA graphs, served by `serve.py` on an RTX 4060
+laptop. `demo_record.py` logs when each token reached the client and `docs/render_demo.py` draws it
+at that moment. One user: 53 tokens in 0.38 s. Eight users at once: 292 tokens in 0.54 s. It is a
+360M-parameter model, so the answers are simple; the speed is the point.
 
 ## Features
 
@@ -19,6 +29,7 @@ tested to leave the output unchanged and benchmarked to show what it buys.
 | Structured output | Replies guaranteed to be valid JSON matching a JSON schema (`response_format`): schema compiled to an automaton, vocabulary trie, cached token masks | 12 |
 | Launch overhead | CUDA graphs: each decode step recorded once and replayed with one launch (static KV cache; positions and masks computed on the GPU), for plain and speculative decoding | 13 |
 | Engine on the GPU | Batched paged attention for decoding sequences; CUDA graphs for the engine's decode steps (padded batch sizes, a trash block for padding rows, one shared memory pool) | 14 |
+| Kernels and precision | PagedAttention Triton kernel that reads KV blocks in place through the block tables; float16 end to end; speculative decoding with a 1.7B target; tests on every push (GitHub Actions) | 15 |
 
 How the pieces fit together, and why each design was chosen: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -43,28 +54,31 @@ Then call it like OpenAI's API:
 
 Measured on a laptop with an AMD Ryzen CPU (8 cores) and an NVIDIA RTX 4060 Laptop GPU (8 GB), Windows,
 PyTorch 2.15, float32 unless noted. `run_checks.bat` reruns every benchmark on the CPU and
-`run_checks_gpu.bat` on the GPU; the numbers below are copied from the files they write in `benchmarks/`
-(GPU files end in `_cuda`).
+`run_checks_gpu.bat` on the GPU; `check_final.bat` reruns the GPU ones with the PagedAttention kernel and
+in float16. The numbers below are copied from the files they write in `benchmarks/` (GPU files end in
+`_cuda`, half-precision ones in `_fp16`).
 
 | What | CPU | GPU (RTX 4060 Laptop) |
 | --- | --- | --- |
 | **KV cache**: decode speed vs recomputing the whole sequence | 7.3x faster (256-token prompt) | 3.2x faster (512-token prompt) |
-| **CUDA graphs**: one request at a time, vs the KV cache alone | - | GPT-2: 99 to **382 tokens/s (3.9x)**; SmolLM2-360M: 21.8 to **114.9 tokens/s (5.3x)**; identical tokens |
-| **Batching**: total throughput vs one prompt | 5.2x at 16 prompts | 17.8x at 16, **62.0x at 64** (5,095 tokens/s) |
-| **Engine**: static batching vs one request at a time | 1.6x | 4.7x |
-| **Engine**: continuous batching vs one request at a time | **2.5x** | 5.0x; **11.8x with CUDA graphs** (1,206 tokens/s). SmolLM2-360M: 4.4x, **13.7x** with graphs |
-| **Paged KV cache**: peak memory vs reserving the max length per request | 58.5 MB vs 576 MB | 82.1 MB vs 576 MB |
-| **Prefix caching**: requests sharing a system prompt | 78% of prompt tokens reused, 1.25 s to 0.83 s | 88% reused, 0.32 s to 0.22 s |
+| **CUDA graphs**: one request at a time, vs the KV cache alone | - | GPT-2: 99 to **382 tokens/s (3.9x)**, 538-622 tokens/s in float16; SmolLM2-360M: 21.8 to **114.9 tokens/s (5.3x)**, **163.4** in float16 |
+| **Batching**: total throughput vs one prompt | 5.2x at 16 prompts | 17.8x at 16, **62.0x at 64** (5,095 tokens/s); float16: 5,392 tokens/s at 64 |
+| **Engine**: static batching vs one request at a time | 1.6x | 4.6x; float16 4.9x |
+| **Engine**: continuous batching vs one request at a time | **2.5x** | 7.4x; **16.7x with CUDA graphs** (1,360 tokens/s); float16 with graphs **24.2x (2,011 tokens/s)**. SmolLM2-360M, float16: 5.5x, **22.6x** with graphs |
+| **Paged KV cache**: peak memory vs reserving the max length per request | 58.5 MB vs 576 MB | 82.1 MB vs 576 MB (41.1 MB vs 288 MB in float16) |
+| **Prefix caching**: requests sharing a system prompt | 78% of prompt tokens reused, 1.25 s to 0.83 s | 88% reused, 0.39 s to 0.25 s |
 | **int8 weights** (GPT-2) | 475 MB to 232 MB, perplexity unchanged | same, perplexity -0.1% |
 | **int4 weights** (GPT-2) | 194 MB, perplexity +17.4% | 194 MB, perplexity +19.4% |
-| **Speculative decoding** (SmolLM2-360M drafted by SmolLM2-135M) | 0.78-0.87x, slower | 0.60-0.71x; with CUDA graphs 92-103 tokens/s, still below the graphed target alone (114) ([why](#where-the-time-goes-on-the-gpu)) |
-| **vs Hugging Face transformers** (SmolLM2-360M, batch 1) | 8.4 vs 8.7 tokens/s, identical tokens | 21.8 vs 24.4 tokens/s; **114.9 with CUDA graphs, 4.7x faster than Hugging Face**; identical tokens |
-| **Load test** (streaming API, GPT-2) | 27.9 to 77.4 tokens/s from 1 to 8 users | 1 to 16 users: 67.7 to 849.9 tokens/s; with CUDA graphs 269.9 to **2,148.8 tokens/s**, 5 ms between tokens |
-| **Triton kernels** (fp16) | - | RMSNorm 32x faster than PyTorch ops; attention 24-28x faster than naive and level with PyTorch's fused SDPA at 1-2K tokens (slower at 512) |
+| **Speculative decoding**, SmolLM2-360M drafted by SmolLM2-135M | 0.78-0.87x, slower | 0.60-0.71x; with CUDA graphs 92-103 tokens/s, below the graphed target alone (114) |
+| **Speculative decoding**, SmolLM2-1.7B drafted by SmolLM2-135M (float16) | - | 0.36-0.51x without graphs; with CUDA graphs **80.7 tokens/s, 1.39x the graphed target alone** (57.9) and 2.75x the plain target (29.4) ([why](#week-15-a-pagedattention-kernel-half-precision-and-a-draft-that-pays)) |
+| **vs Hugging Face transformers** (SmolLM2-360M, batch 1) | 8.4 vs 8.7 tokens/s, identical tokens | 21.8 vs 24.4 tokens/s; **114.9 with CUDA graphs, 4.7x faster than Hugging Face**; float16: **163.4 vs 23.3 tokens/s (7.0x)**; identical tokens in both |
+| **Load test** (streaming API, GPT-2) | 27.9 to 77.4 tokens/s from 1 to 8 users | 1 to 16 users: 67.7 to 849.9 tokens/s; with CUDA graphs 269.9 to **2,148.8 tokens/s**, 5 ms between tokens; float16 with graphs: **2,674 tokens/s at 16 users** (3 ms between tokens), 2,873 at 64 (13 ms) |
+| **Triton kernels** (fp16) | - | **PagedAttention decode 10.7x faster** than gathering the blocks first (32 sequences of 64-1,024 tokens); RMSNorm 44x faster than PyTorch ops; attention 22-27x faster than naive at 1-2K tokens (9x at 512) and level with PyTorch's fused SDPA (0.9-1.1x) |
 | **Structured output** (SmolLM2-360M, 30 extraction prompts) | - | **100% valid JSON, 100% schema match** (57% and 0% without the constraint); 94-100% of fields right; no speed cost |
 
 The CPU run scored perplexity on 8,000 tokens and the GPU run on 20,000, so their baselines differ (42.18 and 37.73).
-Speculative decoding gives exactly the same tokens as the target model alone in every run.
+Speculative decoding gives exactly the same tokens as the target model alone in every float32 run and in the
+float16 runs without CUDA graphs; for the float16 1.7B runs with graphs, see the end of the Week 15 section.
 
 ### Where the time goes on the GPU
 
@@ -100,15 +114,47 @@ Then CUDA graphs, the way vLLM does them. Only decode-only steps are recorded (m
 prompts are in). The batch is padded to a fixed size (1, 2, 4 ... 64) and the block tables to a fixed
 width (4, 8 ... 64 blocks), with one graph per pair, all sharing one memory pool. Padding rows write
 into a spare "trash" block the block manager never hands out, so they can't touch real data. The
-server records every graph at startup. Result: **11.8x** over one request at a time for GPT-2 (328 of
-352 steps replayed), and the streaming server serves 16 users at 2,149 tokens/s, 5 ms between tokens,
-up from 139 tokens/s and 113 ms before Week 14.
+server records every graph at startup. Result at the end of Week 14: **11.8x** over one request at a
+time for GPT-2 (328 of 352 steps replayed), and the streaming server served 16 users at 2,149 tokens/s,
+5 ms between tokens, up from 139 tokens/s and 113 ms before Week 14.
 
-**Still to do:** speculative decoding still loses, now for a different reason. With launch overhead
-gone, each step costs what reading the model's weights costs. A draft only 2.7x smaller than the target
-spends most of what it saves: four draft steps plus one verify step cost more than the 3.2 tokens they
-produce on average (57% of guesses accepted). It should pay off with a much bigger gap between the
-models, such as SmolLM2-1.7B drafted by the 135M model.
+That left speculative decoding losing for a new reason. With launch overhead gone, each step costs what
+reading the model's weights costs, and a draft only 2.7x smaller than the target spends most of what it
+saves: four draft steps plus one verify step cost more than the 3.2 tokens they produce on average.
+
+### Week 15: a PagedAttention kernel, half precision, and a draft that pays
+
+**PagedAttention kernel.** Week 14's batched decode attention still copied every sequence's KV blocks
+into one padded tensor before attending. `kernels.paged_decode_attention` skips the copy: one Triton
+program per (sequence, KV head) walks that sequence's block table, loads each 16-token block where it
+sits, and keeps a running (online) softmax, handling all the query heads that share the KV head at
+once. For 32 sequences of 64 to 1,024 tokens, decode attention drops from 2.45 ms to 0.23 ms (10.7x).
+In the float32 engine, continuous batching went from 510 to 605 tokens/s and the graphed engine from
+1,206 to 1,360 tokens/s. (The one-request baseline ran slower in this run, 81 vs 103 tokens/s, so
+compare those tokens/s rather than the 7.4x and 16.7x ratios.) Because the kernel takes block tables of
+any length, the engine records one graph per batch size instead of one per batch size and table width,
+and graphed sequences can reach 2,048 tokens instead of 1,024 when the model's context allows.
+
+**Half precision.** float16 halves the bytes of every weight and cached key/value. Without CUDA graphs
+it changes almost nothing (GPT-2, one request: 96 tokens/s vs 99), because launches, not bytes, are the
+limit there. With graphs it pays: the GPT-2 engine reaches 2,011 tokens/s (24.2x one request at a
+time), SmolLM2-360M decodes one request at 163 tokens/s (7.0x Hugging Face, identical tokens), and the
+streaming server gives 16 users 2,674 tokens/s with 3 ms between tokens.
+
+**A draft that pays.** SmolLM2-1.7B has 24 layers and 3.4 GB of float16 weights; the 135M draft has 30
+layers and 0.27 GB. Without graphs each draft token costs more kernel launches than a whole verify pass
+of the target, so speculative decoding runs at 0.36-0.51x. With graphs the launches are gone and each
+step costs its memory reads, where the draft is about 12x cheaper. Now guessing pays: with 2 guesses
+per round, 61% are accepted, each target pass yields 2.22 tokens, and decoding runs at **80.7 tokens/s,
+1.39x the graphed target alone** (57.9). Reading 3.4 GB per token at the RTX 4060 Laptop's 256 GB/s caps
+one-token-at-a-time decoding near 75 tokens/s; speculative decoding gets past that ceiling because one
+read of the weights yields more than one token.
+
+**Same output?** Every float32 run, and the float16 runs on SmolLM2-360M, match token for token. On the
+1.7B model in float16, the CUDA-graph runs (the graphed target alone included) drift from the plain run
+somewhere in their 96 tokens, while speculative decoding without graphs still matches it exactly.
+`check_divergence.py` finds the first token where they part and how close the model's top two choices
+were there.
 
 ### Reproduce
 
@@ -132,15 +178,16 @@ vLLM and llama.cpp comparisons: [docs/COMPARISON.md](docs/COMPARISON.md).
 
     python -m pytest -v
 
-108 tests. The 10 in `test_kernels.py`, 6 in `test_cuda_graph.py` and 6 in `test_engine_graphs.py`
-need an NVIDIA GPU (and Triton, for the kernels); they are skipped without one.
+115 tests. The 17 in `test_kernels.py`, 6 in `test_cuda_graph.py` and 6 in `test_engine_graphs.py`
+need an NVIDIA GPU (and Triton, for the kernels); they are skipped without one. GitHub Actions runs the
+rest on every push (the badge at the top); the GPU ones were run on the RTX 4060 with `check_final.bat`.
 
 - `test_parity.py`, `test_llama.py`: both models match Hugging Face's logits.
 - `test_generation.py`: KV cache and batching never change the output.
 - `test_engine.py`: the engine gives the same text however it batches, chunks, pages or preempts.
 - `test_quant.py`: quantization error stays within half a quantization step.
 - `test_speculative.py`: speculative decoding never changes the output.
-- `test_kernels.py`: Triton kernels match PyTorch (GPU only).
+- `test_kernels.py`: Triton kernels match PyTorch, including PagedAttention over ragged block tables (GPU only).
 - `test_server.py`: the API speaks OpenAI's format; streamed and normal replies match.
 - `test_structured.py`: every path through the schema automaton is valid JSON for the schema; trie masks equal brute force.
 - `test_structured_model.py`: with GPT-2, the engine and the API, constrained replies always parse and match the schema.
@@ -159,8 +206,9 @@ pytorch.org; Triton comes with it.
 
 Then add `--device cuda` (and optionally `--dtype float16`) to any script or to `serve.py`, and
 `--cuda-graph` to `generate.py` or `serve.py` to replay decode steps as CUDA graphs. Double-click
-`run_checks_gpu.bat` to run the tests and every benchmark on the GPU, or `check_cuda_graphs.bat` /
-`check_week14.bat` for the CUDA graph tests and benchmarks only. The Triton kernels
+`run_checks_gpu.bat` to run the tests and every benchmark on the GPU, `check_cuda_graphs.bat` /
+`check_week14.bat` for the CUDA graph tests and benchmarks only, or `check_final.bat` for the
+PagedAttention kernel, float16, the 1.7B speculative run and the demo recording. The Triton kernels
 turn on automatically when Triton is installed.
 
 ## Layout
@@ -170,9 +218,12 @@ turn on automatically when Triton is installed.
     servellm/engine/ sequence.py, block_manager.py, paged_cache.py, scheduler.py, engine.py, graphs.py
     tests/           one file per feature
     benchmarks/      results written by the benchmark scripts
-    docs/            architecture and comparison notes
-    run_checks.bat, run_checks_gpu.bat, check_cuda_graphs.bat, check_week14.bat, setup_gpu.bat, check_gpu.py
+    docs/            architecture and comparison notes; demo.gif, drawn by render_demo.py from demo_trace.json
+    demo_record.py   records the demo: starts serve.py, times every streamed token
+    run_checks.bat, run_checks_gpu.bat, check_cuda_graphs.bat, check_week14.bat, check_final.bat,
+    setup_gpu.bat, check_gpu.py
                      one-click checks and GPU setup on Windows
+    .github/workflows/tests.yml   runs the tests on every push
 
 ## Status
 - [x] Week 1: GPT-2 from scratch, outputs match Hugging Face
@@ -189,6 +240,7 @@ turn on automatically when Triton is installed.
 - [x] Week 12: structured output (JSON schema)
 - [x] Week 13: CUDA graphs for single-request and speculative decoding
 - [x] Week 14: batched paged attention and CUDA graphs for the continuous-batching engine
+- [x] Week 15: PagedAttention Triton kernel, float16, speculative decoding that beats the target, CI, demo
 
 ## Structured output example
 
