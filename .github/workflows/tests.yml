@@ -1,6 +1,6 @@
 # Runs the whole test suite on every push and pull request, on a CPU. The tests that need an
 # NVIDIA GPU (Triton kernels, CUDA graphs) skip themselves here; they were run on an RTX 4060
-# with run_checks_gpu.bat, check_cuda_graphs.bat and check_week14.bat.
+# with run_checks_gpu.bat, check_cuda_graphs.bat, check_week14.bat and check_final.bat.
 name: tests
 
 on:

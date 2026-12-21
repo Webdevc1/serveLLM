@@ -37,6 +37,17 @@ def wrap(text, width):
     return lines
 
 
+def first_lines(text, width, n):
+    """The first n wrapped lines; a cut-off answer ends in an ellipsis instead of scrolling away its start."""
+    lines = wrap(text, width)
+    if len(lines) > n:
+        lines = lines[:n]
+        while len(lines) > 1 and not lines[-1].strip():          # don't end on a blank line
+            lines.pop()
+        lines[-1] = lines[-1][:width - 1].rstrip() + "…"
+    return lines
+
+
 def header(d, trace, subtitle):
     d.rectangle([0, 0, W, 34], fill=PANE)
     for i, c in enumerate([(237, 106, 94), (245, 191, 79), (98, 197, 84)]):
@@ -57,7 +68,7 @@ def scene_single(trace):
         d = ImageDraw.Draw(img)
         header(d, trace, "One user")
         d.text((20, 80), "> " + s["question"], font=F16, fill=FG)
-        text = "".join(p for tt, p in pieces if tt <= t)
+        text = "".join(p for tt, p in pieces if tt <= t).lstrip()
         y = 114
         for line in wrap(text, 84)[-16:]:
             d.text((20, y), line, font=F16, fill=GOOD)
@@ -90,7 +101,7 @@ def scene_multi(trace):
             d.text((x + 8, y + 5), q[:50], font=F12, fill=FG)
             shown = [p for tt, p in pieces if tt <= t]
             done += len(shown)
-            for j, line in enumerate(wrap("".join(shown), 53)[-4:]):
+            for j, line in enumerate(first_lines("".join(shown).lstrip(), 53, 4)):
                 d.text((x + 8, y + 24 + j * 16), line, font=F12, fill=GOOD)
         if t > 0:
             d.text((20, H - 34), f"{done} tokens so far   ·   {done / max(t, 1e-9):.0f} tokens/s across all users",
