@@ -68,11 +68,21 @@ def main():
     t_static = perf_counter() - t0
 
     engine = Engine(model, max_seqs=args.concurrency)
-    _, t_cont = run(engine, prompts, [SamplingParams(max_tokens=n) for n in outs])
+    engine_seqs, t_cont = run(engine, prompts, [SamplingParams(max_tokens=n) for n in outs])
     st = engine.stats()
+    methods = [("One request at a time", t_one), ("Static batching", t_static), ("Continuous batching", t_cont)]
+
+    if dev.type == "cuda":                                    # Week 14: decode steps as CUDA graphs
+        g_engine = Engine(model, max_seqs=args.concurrency, cuda_graphs=True)
+        g_engine.capture_graphs()                             # recorded up front, like a server warming up
+        g_seqs, t_graph = run(g_engine, prompts, [SamplingParams(max_tokens=n) for n in outs])
+        g_st = g_engine.stats()
+        same = [s.output for s in g_seqs] == [s.output for s in engine_seqs]
+        methods.append((f"Continuous batching + CUDA graphs ({g_st['graph_replays']} of {g_st['steps']} steps replayed"
+                        f"{'' if same else ', OUTPUT DIFFERS'})", t_graph))
 
     lines += ["## Throughput", "", "| Method | Time (s) | Useful tokens/s | Speedup |", "| --- | --- | --- | --- |"]
-    for name, t in [("One request at a time", t_one), ("Static batching", t_static), ("Continuous batching", t_cont)]:
+    for name, t in methods:
         lines.append(f"| {name} | {t:.2f} | {useful / t:.1f} | {t_one / t:.1f}x |")
         print(lines[-1], flush=True)
 
