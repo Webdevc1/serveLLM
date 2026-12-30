@@ -22,7 +22,8 @@ How it works
 
 Supported JSON Schema: type (object, array, string, number, integer, boolean, null, or a list of
 them), properties, required, items, minItems, maxItems, enum, const, anyOf (when the first
-character decides the branch), and local $ref/$defs (no recursion).
+character decides the branch, or when the branches are objects told apart by their first property,
+like {"name": "open_app", ...}: that is what a tool call looks like), and local $ref/$defs (no recursion).
 Object properties are generated in the order the schema lists them; optional ones may be skipped.
 Formatting is compact: no whitespace except an optional single space after ':' and ','.
 """
@@ -85,7 +86,8 @@ class Grammar:
             return self._add(("enum", tuple(sorted({json.dumps(v, ensure_ascii=False, separators=(",", ":")) for v in vals}))))
         if "anyOf" in s or "oneOf" in s:
             members = [self._compile(m) for m in s.get("anyOf", s.get("oneOf"))]
-            return self._union(members)
+            tagged = self._tagged(members)
+            return self._union(members) if tagged is None else tagged
         t = s.get("type")
         if isinstance(t, list):
             return self._union([self._compile({**s, "type": x}) for x in t])
@@ -119,6 +121,27 @@ class Grammar:
             return self._add(("enum", ("null",)))
         raise SchemaError(f"unsupported type {t!r}")
 
+    def _tagged(self, members):
+        """Objects that all start with the same required property, each with its own fixed text there.
+        The model writes that text first, and it decides which object the rest has to match."""
+        keys, tags = set(), {}
+        for m in members:
+            node = self.nodes[m]
+            if len(members) < 2 or node[0] != "object" or not node[1]:
+                return None
+            name, value, required = node[1][0]
+            value = self.nodes[value]
+            if not required or value[0] != "enum" or not all(v.startswith('"') for v in value[1]):
+                return None
+            keys.add(name)
+            for text in value[1]:
+                if text in tags:
+                    return None
+                tags[text] = m
+        if len(keys) != 1:
+            return None
+        return self._add(("tagged", json.dumps(keys.pop(), ensure_ascii=False) + ":", tuple(sorted(tags.items()))))
+
     def _union(self, members):
         firsts = {}
         for m in members:
@@ -135,7 +158,7 @@ class Grammar:
     def first_chars(self, n):
         node = self.nodes[n]
         k = node[0]
-        if k in ("object", "free_object"):
+        if k in ("object", "free_object", "tagged"):
             return {"{"}
         if k == "array":
             return {"["}
@@ -193,7 +216,7 @@ class Grammar:
                 if frame is None:
                     return None
                 kind = frame[0]
-                if kind in ("S", "O", "F", "A"):             # opening char consumed by _open_value
+                if kind in ("S", "O", "F", "A", "T"):        # opening char consumed by _open_value
                     stack.append(frame)
                     return tuple(stack)
                 # N and L frames consume ch themselves: fall through
@@ -240,6 +263,8 @@ class Grammar:
             return None
         if k == "object":
             return ("O", n, 0, "open") if ch == "{" else None
+        if k == "tagged":
+            return ("T", n, 0, None) if ch == "{" else None
         if k == "free_object":
             return ("F", "open") if ch == "{" else None
         if k == "array":
@@ -271,6 +296,7 @@ class Grammar:
 
     # numbers: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?   (integers: no fraction/exponent)
     # Digit runs are capped (15 digits, 3 in the exponent) so a model can't ramble digits forever.
+    # A positive exponent gets 2: 1e999 is valid JSON, but every parser reads it as infinity.
     MAX_DIGITS, MAX_EXP = 15, 3
 
     def _N(self, f, ch):
@@ -299,9 +325,9 @@ class Grammar:
             else:
                 return ("reprocess",)
         elif p == "exp":
-            nxt = ("expsign", 0) if ch in "+-" else ("expdig", 1) if digit else None
-        elif p == "expsign":
-            nxt = ("expdig", 1) if digit else None
+            nxt = ("expsign", 0) if ch == "-" else ("expsign", 1) if ch == "+" else ("expdig", 2) if digit else None
+        elif p == "expsign":                             # n = digits already used up by a positive sign
+            nxt = ("expdig", n + 1) if digit else None
         else:                                            # expdig
             if digit:
                 nxt = ("expdig", n + 1) if n < self.MAX_EXP else None
@@ -369,6 +395,22 @@ class Grammar:
                 return ("stay", ("O", n, idx, "comma_sp"))
             return self._O(("O", n, idx, ("key", self._key_options(n, idx), 0)), ch) if ch == '"' else None
         return None
+
+    # objects told apart by their first property: '"name":', then one of the texts that pick the object
+    def _T(self, f, ch):
+        _, n, pos, opts = f
+        _, key, tags = self.nodes[n]
+        if opts is None:
+            if pos < len(key):
+                return ("stay", ("T", n, pos + 1, None)) if key[pos] == ch else None
+            if ch == " " and pos == len(key):
+                return ("stay", ("T", n, pos + 1, None))
+            opts, pos = tags, 0
+        match = tuple(o for o in opts if len(o[0]) > pos and o[0][pos] == ch)
+        if not match:
+            return None
+        done = [o for o in match if len(o[0]) == pos + 1]     # a finished text ends in '"', so it is unique
+        return ("stay", ("O", done[0][1], 0, "after") if done else ("T", n, pos + 1, match))
 
     # free-form objects ({"type": "object"} with no properties, or JSON mode)
     def _F(self, f, ch):
@@ -462,6 +504,19 @@ class TokenIndex:
             else:
                 plain.append(i)
         self.plain = frozenset(plain)
+        self.newline = next((i for i, s in enumerate(strings) if s == "\n"), None)
+        self._plain_masks = {}
+
+    def plain_mask(self, V, device):
+        """The mask for "inside a string", where nearly every token is fine. Made once, then copied:
+        building it from 150,000 ids takes far longer than the model needs for a token."""
+        key = (V, str(device))
+        if key not in self._plain_masks:
+            import torch
+            mask = torch.ones(V, dtype=torch.bool)
+            mask[torch.tensor([i for i in self.plain if i < V], dtype=torch.long)] = False
+            self._plain_masks[key] = mask.to(device)
+        return self._plain_masks[key]
 
     @staticmethod
     def _insert(root, s, i):
@@ -544,8 +599,12 @@ class JsonConstraint:
         key = (self.state, V, logits.device)
         mask = self.grammar.tensor_cache.get(key)
         if mask is None:
-            ids = [i for i in self.allowed() if i < V]
-            mask = torch.ones(V, dtype=torch.bool, device=logits.device)       # True = blocked
+            if self.state and self.state[-1] == ("S", 0):
+                ids = [i for i in self.allowed() - self.index.plain if i < V]
+                mask = self.index.plain_mask(V, logits.device).clone()
+            else:
+                ids = [i for i in self.allowed() if i < V]
+                mask = torch.ones(V, dtype=torch.bool, device=logits.device)   # True = blocked
             if ids:
                 mask[torch.tensor(ids, device=logits.device)] = False
             with self.grammar.lock:
@@ -553,6 +612,63 @@ class JsonConstraint:
                     self.grammar.tensor_cache.clear()
                 self.grammar.tensor_cache[key] = mask
         return logits.masked_fill(mask, float("-inf"))
+
+
+class AfterTrigger:
+    """Free text until the model writes `trigger`, and from there JSON for the schema.
+    With trigger "<tool_call>" the model itself decides: talk, or call a tool. If it calls one, the
+    name exists and the arguments fit, by construction."""
+
+    def __init__(self, trigger: str, inner: JsonConstraint):
+        self.trigger, self.inner, self.index = trigger, inner, inner.index
+        self.tail, self.on, self.gap = "", False, False
+
+    def fresh(self):
+        return AfterTrigger(self.trigger, self.inner.fresh())
+
+    @property
+    def done(self) -> bool:
+        return self.on and self.inner.done
+
+    def advance(self, token_id: int):
+        s = self.index.strings[token_id] if token_id < len(self.index.strings) else None
+        if not self.on:
+            self.tail = (self.tail + (s or ""))[-4 * len(self.trigger):]
+            at = self.tail.find(self.trigger)
+            if at >= 0:
+                self.on = self.gap = True
+                rest = self.tail[at + len(self.trigger):].lstrip("[ \n")     # some models write a list of calls
+                if rest:
+                    self.gap = False
+                    self.inner.state = self.inner.grammar.feed(self.inner.state, rest) or self.inner.state
+            return
+        if self.gap and s is not None and not s.strip():                   # the line break before the JSON
+            self.gap = False
+            return
+        self.gap = False
+        self.inner.advance(token_id)
+
+    def apply(self, logits):
+        if not self.on:
+            return logits
+        out = self.inner.apply(logits)
+        if self.gap and self.index.newline is not None and self.index.newline < logits.shape[-1]:
+            out[..., self.index.newline] = logits[..., self.index.newline]
+        return out
+
+
+def tool_schema(tools) -> dict:
+    """OpenAI-style tool descriptions -> the schema of one call: {"name": ..., "arguments": {...}}."""
+    calls = []
+    for t in tools:
+        fn = t.get("function", t)
+        args = fn.get("parameters") or {"type": "object", "properties": {}}
+        try:
+            Grammar(args)
+        except SchemaError:
+            args = {"type": "object"}                    # a schema we can't enforce: any JSON object
+        calls.append({"type": "object", "properties": {"name": {"const": fn["name"]}, "arguments": args}, "required": ["name", "arguments"]})
+    return calls[0] if len(calls) == 1 else {"anyOf": calls}
 
 
 def make_constraint(schema, tokenizer) -> JsonConstraint:

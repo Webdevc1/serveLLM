@@ -33,6 +33,10 @@
 | Structured output by masking logits with a schema automaton | Valid JSON is guaranteed, and sampling settings still work | Retrying until the reply parses: slow, and can still fail |
 | Vocabulary trie + per-state mask cache | A token's validity depends only on the automaton state, which repeats constantly | Testing all 50k tokens each step: far too slow in Python |
 
+| Tool calls: free text until `<tool_call>`, then the grammar | The model itself decides to talk or act, and a call can't be malformed | Forcing JSON for every reply: it could never just answer |
+| `anyOf` told apart by the first property | The tool's name is written first, so the automaton stays deterministic: one state, one set of allowed characters | Tracking every branch at once: states multiply, and the mask cache stops hitting |
+| Unloading drops the whole engine | CUDA graphs are recorded for fixed addresses, so moving the weights would break them anyway | Moving weights to RAM: keeps 3.4 GB of a laptop's 16 |
+
 ## Structured output (Week 12)
 
 `servellm/structured.py` makes the reply valid JSON that matches a JSON schema

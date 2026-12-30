@@ -19,7 +19,7 @@ at that moment. One user: 53 tokens in 0.38 s. Eight users at once: 292 tokens i
 
 | Area | What's implemented | Week |
 | --- | --- | --- |
-| Models | GPT-2 and Llama-style models (RoPE, RMSNorm, SwiGLU, grouped-query attention), outputs match Hugging Face | 1, 3 |
+| Models | GPT-2, Llama-style models (RoPE, RMSNorm, SwiGLU, grouped-query attention) and Qwen3 (QK norm), outputs match Hugging Face | 1, 3, 16 |
 | Decoding | KV cache; greedy, temperature, top-k, top-p, seeded sampling | 2 |
 | Batching | Static batching with padding masks; continuous batching with chunked prefill | 4, 5, 9 |
 | Memory | Paged KV cache (block tables), preemption with recompute, prefix caching | 6, 9 |
@@ -27,6 +27,8 @@ at that moment. One user: 53 tokens in 0.38 s. Eight users at once: 292 tokens i
 | Latency | Speculative decoding (exact for greedy and sampling) | 10 |
 | Serving | OpenAI-compatible `/v1/chat/completions`, streaming over SSE, `/metrics` | 4, 11 |
 | Structured output | Replies guaranteed to be valid JSON matching a JSON schema (`response_format`): schema compiled to an automaton, vocabulary trie, cached token masks | 12 |
+| Tool calls | The model decides to talk or to call a tool; a call always names a real tool and its arguments always fit | 16 |
+| Ollama's API | `/api/chat`, `/api/tags`, `/api/ps`: programs written for Ollama only need another address. An idle model leaves the GPU and comes back at the next request | 16 |
 | Launch overhead | CUDA graphs: each decode step recorded once and replayed with one launch (static KV cache; positions and masks computed on the GPU), for plain and speculative decoding | 13 |
 | Engine on the GPU | Batched paged attention for decoding sequences; CUDA graphs for the engine's decode steps (padded batch sizes, a trash block for padding rows, one shared memory pool) | 14 |
 | Kernels and precision | PagedAttention Triton kernel that reads KV blocks in place through the block tables; float16 end to end; speculative decoding with a 1.7B target; tests on every push (GitHub Actions) | 15 |
@@ -161,6 +163,27 @@ different order, and in half precision that rounding tipped a near-tie. The plai
 recompute without any cache, and speculative decoding without graphs matches it exactly, so speculation
 itself changes nothing ([result](benchmarks/divergence_smollm2-1.7b_cuda_fp16.md)).
 
+### Week 16: a brain for a desktop assistant
+
+[Alcom](https://github.com/Webdevc1/alcom-desktop-mate), a desktop mate that takes spoken orders, can now think with ServeLLM
+instead of Ollama. That needed four things:
+
+- **Tool calls.** The model writes freely until it writes `<tool_call>`. From there a grammar takes over: an `anyOf` of
+  `{"name": "open_app", "arguments": {...}}` objects told apart by their first property, so the name picks which arguments
+  are allowed. A random, untrained model already makes only valid calls (`tests/test_tools.py`). Whether it is the *right*
+  call is up to the model.
+- **Qwen3**, which is trained to use tools. The only new piece is QK norm: an RMSNorm on every head's queries and keys.
+- **Loading without a second copy.** The model is built without memory (PyTorch's `meta` device) and each tensor is read from
+  disk straight to the GPU. Before, a 1.7B model was built in float32 in RAM first, about 10 GB of it.
+- **Letting go of the GPU.** After `--keep-alive` without a request, or when asked, the model, the KV cache and the CUDA graphs
+  are dropped. The next request loads them again.
+
+    python download_model.py qwen3-1.7b
+    python serve.py --model weights/qwen3-1.7b --device cuda --dtype float16 --cuda-graph --kv-cache-mb 768 --max-seqs 4 --lazy --keep-alive 30m
+
+Random models also found a bug in Week 12's grammar: `9e999` is valid JSON, but every parser reads it as infinity. Positive
+exponents now stop at two digits.
+
 ### Reproduce
 
 Every number comes from a script in this repo. Results land in `benchmarks/`; add `--device cuda` for the GPU.
@@ -184,7 +207,7 @@ vLLM and llama.cpp comparisons: [docs/COMPARISON.md](docs/COMPARISON.md).
 
     python -m pytest -v
 
-115 tests. The 17 in `test_kernels.py`, 6 in `test_cuda_graph.py` and 6 in `test_engine_graphs.py`
+152 tests. The 17 in `test_kernels.py`, 6 in `test_cuda_graph.py` and 6 in `test_engine_graphs.py`
 need an NVIDIA GPU (and Triton, for the kernels); they are skipped without one. GitHub Actions runs the
 rest on every push (the badge at the top); the GPU ones were run on the RTX 4060 with `check_final.bat`.
 
@@ -197,6 +220,8 @@ rest on every push (the badge at the top); the GPU ones were run on the RTX 4060
 - `test_server.py`: the API speaks OpenAI's format; streamed and normal replies match.
 - `test_structured.py`: every path through the schema automaton is valid JSON for the schema; trie masks equal brute force.
 - `test_structured_model.py`: with GPT-2, the engine and the API, constrained replies always parse and match the schema.
+- `test_qwen3.py`: logits, cache and engine match Hugging Face's Qwen3 on small random models.
+- `test_tools.py`: every tool call is valid whatever the model writes; Ollama's API; the model leaves the GPU and comes back.
 - `test_cuda_graph.py`: the static cache gives the same logits as the growing one (single and multi-token steps, rollback,
   grouped-query attention); graphed decoding and graphed speculative decoding give exactly the same tokens.
 - `test_engine_graphs.py`: batched decode attention equals one-sequence-at-a-time; the graphed engine gives the same text
@@ -247,6 +272,7 @@ turn on automatically when Triton is installed.
 - [x] Week 13: CUDA graphs for single-request and speculative decoding
 - [x] Week 14: batched paged attention and CUDA graphs for the continuous-batching engine
 - [x] Week 15: PagedAttention Triton kernel, float16, speculative decoding that beats the target, CI, demo
+- [x] Week 16: tool calls, Qwen3, Ollama's API, low-memory loading, sleeping when idle (not measured on the GPU yet)
 
 ## Structured output example
 

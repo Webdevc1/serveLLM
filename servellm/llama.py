@@ -9,6 +9,8 @@ What changes from GPT-2, and why:
              head. The KV cache shrinks by the same factor (e.g. 3 query heads per KV head
              = a 3x smaller cache), which matters a lot when serving many users.
   No biases, and separate q/k/v projections.
+  QK norm  - Qwen3 only: q and k of every head get their own RMSNorm before RoPE, which keeps
+             attention scores in a sane range. Everything else in Qwen3 is the same as Llama.
 
 Module names match Hugging Face's checkpoint keys (model.layers.0.self_attn.q_proj...).
 """
@@ -20,7 +22,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import load_file
+from safetensors import safe_open
 
 from . import kernels
 from .cache import DenseContext
@@ -39,6 +41,7 @@ class LlamaConfig:
     max_position_embeddings: int = 2048
     tie_word_embeddings: bool = False
     head_dim: int | None = None
+    qk_norm: bool = False
 
     def __post_init__(self):
         if self.head_dim is None:
@@ -48,7 +51,12 @@ class LlamaConfig:
     def from_json(cls, path) -> "LlamaConfig":
         raw = json.loads(Path(path).read_text())
         raw.setdefault("num_key_value_heads", raw["num_attention_heads"])
-        if raw.get("rope_scaling"):
+        rope = raw.get("rope_parameters") or {}              # newer configs keep the RoPE settings in here
+        raw.setdefault("rope_theta", rope.get("rope_theta", 10000.0))
+        raw["qk_norm"] = raw.get("model_type") == "qwen3"
+        if raw.get("attention_bias"):
+            raise ValueError("this model has biases in its attention layers, which ServeLLM doesn't support")
+        if raw.get("rope_scaling") or rope.get("rope_type", "default") != "default":
             warnings.warn("rope_scaling is not implemented yet; long contexts may differ from Hugging Face")
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in raw.items() if k in known})
@@ -100,12 +108,17 @@ class LlamaAttention(nn.Module):
         self.k_proj = nn.Linear(C, self.n_kv * D, bias=False)
         self.v_proj = nn.Linear(C, self.n_kv * D, bias=False)
         self.o_proj = nn.Linear(self.n_head * D, C, bias=False)
+        self.q_norm = RMSNorm(D, cfg.rms_norm_eps) if cfg.qk_norm else None
+        self.k_norm = RMSNorm(D, cfg.rms_norm_eps) if cfg.qk_norm else None
 
     def forward(self, x, cos, sin, ctx):
         B, T, _ = x.shape
         D = self.head_dim
-        q = self.q_proj(x).view(B, T, self.n_head, D).transpose(1, 2)   # [B, H, T, D]
-        k = self.k_proj(x).view(B, T, self.n_kv, D).transpose(1, 2)     # [B, KV, T, D]
+        q = self.q_proj(x).view(B, T, self.n_head, D)
+        k = self.k_proj(x).view(B, T, self.n_kv, D)
+        if self.q_norm is not None:
+            q, k = self.q_norm(q), self.k_norm(k)
+        q, k = q.transpose(1, 2), k.transpose(1, 2)                      # [B, H, T, D], [B, KV, T, D]
         v = self.v_proj(x).view(B, T, self.n_kv, D).transpose(1, 2)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)          # only q and k carry position
         out = ctx.attend(self.layer_idx, q, k, v)                        # cache stores the SMALL K/V
@@ -177,29 +190,39 @@ class Llama(nn.Module):
         return self.logits(self.hidden(idx, ctx))
 
 
-def load_llama(path, dtype=torch.float32) -> Llama:
+@torch.no_grad()
+def load_llama(path, dtype=torch.float32, device="cpu") -> Llama:
+    """Builds the model without memory for its weights, then reads each tensor from disk straight to
+    where it will live. A 1.7B model in float16 needs 3.4 GB on the GPU and almost nothing in RAM;
+    building it first in float32 and copying took 10 GB of RAM."""
     path = Path(path)
     cfg = LlamaConfig.from_json(path / "config.json")
-    model = Llama(cfg)
+    with torch.device("meta"):
+        model = Llama(cfg)
     ours = model.state_dict()
-    loaded = set()
+    loaded = {}
     files = sorted(path.glob("*.safetensors"))
     if not files:
         raise FileNotFoundError(f"No .safetensors files in {path}")
     for f in files:
-        for name, tensor in load_file(str(f)).items():
-            if "rotary_emb.inv_freq" in name:
-                continue                                   # some checkpoints save the RoPE table
-            if name == "lm_head.weight" and cfg.tie_word_embeddings:
-                continue
-            if name not in ours:
-                raise KeyError(f"Checkpoint has a weight your model doesn't: {name}")
-            if tensor.shape != ours[name].shape:
-                raise ValueError(f"{name}: checkpoint {tuple(tensor.shape)} vs model {tuple(ours[name].shape)}")
-            with torch.no_grad():
-                ours[name].copy_(tensor)
-            loaded.add(name)
-    missing = set(ours) - loaded
+        with safe_open(str(f), framework="pt", device=str(device)) as weights:
+            for name in weights.keys():
+                if "rotary_emb.inv_freq" in name:
+                    continue                                   # some checkpoints save the RoPE table
+                if name == "lm_head.weight" and cfg.tie_word_embeddings:
+                    continue
+                if name not in ours:
+                    raise KeyError(f"Checkpoint has a weight your model doesn't: {name}")
+                tensor = weights.get_tensor(name)
+                if tensor.shape != ours[name].shape:
+                    raise ValueError(f"{name}: checkpoint {tuple(tensor.shape)} vs model {tuple(ours[name].shape)}")
+                if tensor.dtype != dtype:
+                    tensor = tensor.to(dtype)
+                elif tensor.device.type == "cpu":
+                    tensor = tensor.clone()                    # or it would keep pointing into the open file
+                loaded[name] = tensor
+    missing = set(ours) - set(loaded)
     if missing:
         raise KeyError(f"Your model has weights the checkpoint didn't fill: {sorted(missing)[:5]}...")
-    return model.to(dtype).eval()
+    model.load_state_dict(loaded, assign=True)
+    return model.eval()
